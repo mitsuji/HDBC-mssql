@@ -8,8 +8,46 @@ It is built on [mssql-simple](https://github.com/mitsuji/mssql-simple) and
 SQL Server 2008 - 2022 and Azure SQL Database (TDS 7.4), TLS with certificate
 validation, TDS 8.0 strict encryption and Microsoft Entra ID tokens.
 
-**Status: work in progress.** The HDBC connection is not implemented yet; see
+**Status: work in progress** (not on Hackage yet); see
 [docs/plan.md](docs/plan.md) (in Japanese).
+
+```haskell
+import Database.HDBC
+import Database.HDBC.MSSQL
+
+main :: IO ()
+main = do
+  conn <- connectMSSQL defaultConnectSettings
+            { csHost = "localhost"
+            , csDatabase = "mydb"
+            , csAuthentication = SqlPassword "sa" "password"
+            }
+  _ <- run conn "INSERT INTO customers (name) VALUES (?)" [toSql "Alice"]
+  commit conn
+  rows <- quickQuery' conn "SELECT id, name FROM customers WHERE id > ?" [toSql (0 :: Int)]
+  print rows
+  disconnect conn
+```
+
+Notes:
+
+- The connection is not in autocommit mode (`SET IMPLICIT_TRANSACTIONS ON`):
+  call `commit`. Disconnecting rolls back what is not committed.
+- Statements with parameters run in `sp_executesql` (`?` becomes `@P1`,
+  `@P2`, ...); a temporary table created there is dropped at its end, so
+  create temporary tables without parameters.
+- The whole response of a statement is read when it is executed; only its
+  first result set is returned.
+- `varchar` / `char` / `text` columns are returned as `SqlByteString` (the
+  bytes in the code page of the collation); `nvarchar` and friends as
+  `SqlString`.
+- `SqlNull` is a NULL `nvarchar`: the server converts it to any column type
+  except `binary` / `varbinary`; write `CONVERT(varbinary(max), ?)` there.
+- SQL Server has no SQLSTATE: `seState` is empty, `seNativeError` is the
+  error number.
+- `rawConnection` gives the mssql-simple connection, to use its API (stored
+  procedures with output parameters, table-valued parameters) in the same
+  session.
 
 ## Build and test
 

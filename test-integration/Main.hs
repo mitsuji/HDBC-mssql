@@ -7,14 +7,17 @@
 module Main (main) where
 
 import Control.Exception (bracket)
+import qualified Data.ByteString as B
+import Data.Int (Int32)
+import Data.List (isInfixOf)
 import Data.Maybe (fromMaybe, isNothing)
+import Data.Time
 import System.Environment (lookupEnv)
 import System.Exit (exitSuccess)
 import Test.Hspec
 
+import Database.HDBC
 import Database.HDBC.MSSQL
-import Database.MSSQLServer.Connection (connectWith, close)
-import Database.MSSQLServer.Query (query_, Only (..))
 
 main :: IO ()
 main = do
@@ -37,10 +40,221 @@ main = do
             }
       hspec $ spec settings
 
+withConn :: ConnectSettings -> (Connection -> IO a) -> IO a
+withConn settings = bracket (connectMSSQL settings) disconnect
+
+-- | Run with a fresh temporary table #t (created without parameters, so
+-- that it lives until the end of the session).
+withTable :: ConnectSettings -> String -> (Connection -> IO a) -> IO a
+withTable settings cols act = withConn settings $ \c -> do
+  runRaw c ("CREATE TABLE #t (" ++ cols ++ ")")
+  act c
+
+-- | Run with a fresh table dbo.<name> (committed), dropped afterwards.
+withDboTable :: ConnectSettings -> String -> String -> (Connection -> IO a) -> IO a
+withDboTable settings name cols act = withConn settings $ \c -> do
+  let t = "dbo." ++ name
+  runRaw c ("IF OBJECT_ID('" ++ t ++ "') IS NOT NULL DROP TABLE " ++ t ++ "; CREATE TABLE " ++ t ++ " (" ++ cols ++ ")")
+  commit c
+  act c `finally'` (do rollback c; runRaw c ("DROP TABLE " ++ t); commit c)
+  where
+    finally' a b = do
+      r <- a `onSqlError` b
+      _ <- b
+      return r
+    onSqlError a b = catchSql a (\e -> b >> throwSqlError e)
+
 spec :: ConnectSettings -> Spec
-spec settings =
-  describe "the test server" $
-    it "accepts a connection" $
-      bracket (connectWith settings) close $ \conn -> do
-        rs <- query_ conn "SELECT 1"
-        map (\(Only n) -> n) rs `shouldBe` [1 :: Int]
+spec settings = do
+  describe "connection" $ do
+    it "describes the driver and the server" $ withConn settings $ \c -> do
+      hdbcDriverName c `shouldBe` "mssql"
+      dbTransactionSupport c `shouldBe` True
+      dbServerVer c `shouldSatisfy` (\v -> not (null v) && '.' `elem` v)
+
+    it "clones" $ withConn settings $ \c -> do
+      c' <- clone c
+      r <- quickQuery' c' "SELECT 1" []
+      disconnect c'
+      r `shouldBe` [[SqlInt32 1]]
+
+  describe "queries" $ do
+    it "returns rows with parameters" $ withConn settings $ \c -> do
+      r <- quickQuery' c "SELECT ? + 1, ?" [toSql (41 :: Int), toSql ("abc" :: String)]
+      r `shouldBe` [[SqlInt64 42, SqlString "abc"]]
+
+    it "returns the column names" $ withConn settings $ \c -> do
+      st <- prepare c "SELECT 1 AS a, N'x' AS [b c]"
+      _ <- execute st []
+      names <- getColumnNames st
+      _ <- fetchAllRows' st
+      names `shouldBe` ["a", "b c"]
+
+    it "describes the result" $ withConn settings $ \c -> do
+      st <- prepare c "SELECT CAST(1 AS int) AS i, CAST(NULL AS nvarchar(10)) AS s, CAST(1.5 AS decimal(9,2)) AS d"
+      _ <- execute st []
+      d <- describeResult st
+      finish st
+      map fst d `shouldBe` ["i", "s", "d"]
+      map (colType . snd) d `shouldBe` [SqlIntegerT, SqlWVarCharT, SqlDecimalT]
+      map (colSize . snd) d `shouldBe` [Just 10, Just 10, Just 9]
+      map (colDecDigits . snd) d `shouldBe` [Nothing, Nothing, Just 2]
+
+    it "fetches row by row" $ withConn settings $ \c -> do
+      st <- prepare c "SELECT n FROM (VALUES (1), (2), (3)) v(n) ORDER BY n"
+      _ <- execute st []
+      a <- fetchRow st
+      b <- fetchRow st
+      finish st
+      d <- fetchRow st
+      (a, b, d) `shouldBe` (Just [SqlInt32 1], Just [SqlInt32 2], Nothing)
+
+    it "returns the first result set of a batch" $ withConn settings $ \c -> do
+      r <- quickQuery' c "SELECT 1; SELECT 2" []
+      r `shouldBe` [[SqlInt32 1]]
+
+    it "returns an empty result with its columns" $ withConn settings $ \c -> do
+      st <- prepare c "SELECT 1 AS a WHERE 1 = 0"
+      _ <- execute st []
+      r <- fetchAllRows' st
+      names <- getColumnNames st
+      (r, names) `shouldBe` ([], ["a"])
+
+    it "leaves ? in literals and comments" $ withConn settings $ \c -> do
+      r <- quickQuery' c "SELECT '?' /* ? */, ? -- ?\n" [toSql (1 :: Int)]
+      r `shouldBe` [[SqlByteString "?", SqlInt64 1]]
+
+    it "rejects a wrong number of parameters" $ withConn settings $ \c ->
+      quickQuery' c "SELECT ?" [] `shouldThrow` (\e -> seNativeError e == -1)
+
+  describe "values" $ do
+    let roundTrip c v = do
+          r <- quickQuery' c "SELECT ?" [v]
+          case r of
+            [[x]] -> return x
+            _ -> fail ("unexpected result: " ++ show r)
+
+    it "round-trips through parameters" $ withConn settings $ \c -> do
+      let day = fromGregorian 2024 2 29
+          tod = TimeOfDay 12 34 56.789
+      mapM_ (\(v, expected) -> roundTrip c v >>= (`shouldBe` expected))
+        [ (SqlString "日本語 text", SqlString "日本語 text")
+        , (SqlString (replicate 5000 'x'), SqlString (replicate 5000 'x'))
+        , (SqlByteString (B.pack [0, 1, 255]), SqlByteString (B.pack [0, 1, 255]))
+        , (SqlInt32 (-5), SqlInt32 (-5))
+        , (SqlInt64 (2 ^ (40 :: Int)), SqlInt64 (2 ^ (40 :: Int)))
+        , (SqlInteger (10 ^ (30 :: Int)), SqlRational (10 ^ (30 :: Int)))
+        , (SqlWord32 4000000000, SqlInt64 4000000000)
+        , (SqlBool True, SqlBool True)
+        , (SqlDouble 1.5, SqlDouble 1.5)
+        , (SqlRational 12.345, SqlRational 12.345)
+        , (SqlLocalDate day, SqlLocalDate day)
+        , (SqlLocalTimeOfDay tod, SqlLocalTimeOfDay tod)
+        , (SqlLocalTime (LocalTime day tod), SqlLocalTime (LocalTime day tod))
+        , (SqlChar 'z', SqlString "z")
+        , (SqlNull, SqlNull)
+        ]
+
+    it "converts zoned and UTC times" $ withConn settings $ \c -> do
+      let zt = ZonedTime (LocalTime (fromGregorian 2024 1 2) (TimeOfDay 3 4 5)) (hoursToTimeZone 9)
+      z <- roundTrip c (SqlZonedTime zt)
+      zonedTimeToUTC (fromSql z) `shouldBe` zonedTimeToUTC zt
+      let ut = UTCTime (fromGregorian 2024 1 2) 3600
+      u <- roundTrip c (SqlUTCTime ut)
+      u `shouldBe` SqlLocalTime (utcToLocalTime utc ut)
+
+    it "reads the column types" $ withConn settings $ \c -> do
+      r <- quickQuery' c (concat
+             [ "SELECT CAST(1 AS bit), CAST(2 AS tinyint), CAST(3 AS smallint), CAST(4 AS int), CAST(5 AS bigint)"
+             , ", CAST(1.25 AS real), CAST(2.5 AS float), CAST(-12.345 AS decimal(10,3)), CAST(1.5 AS numeric(5,1))"
+             , ", CAST(12.3456 AS money), CAST(1.5 AS smallmoney)"
+             , ", CAST('abc' AS varchar(10)), CAST('ab' AS char(3)), CAST(N'あい' AS nvarchar(10)), CAST(N'x' AS nchar(2))"
+             , ", CAST(0x0102 AS varbinary(10)), CAST(0x01 AS binary(2))"
+             , ", CAST('2024-02-29' AS date), CAST('01:02:03.5' AS time(1)), CAST('2024-02-29 01:02:03' AS datetime)"
+             , ", CAST('2024-02-29 01:02:03.1234567' AS datetime2), CAST('2024-02-29 01:02:00' AS smalldatetime)"
+             , ", CAST('6F9619FF-8B86-D011-B42D-00C04FC964FF' AS uniqueidentifier), CAST(N'<a/>' AS xml)"
+             , ", CAST(CAST(7 AS int) AS sql_variant), CAST(NULL AS int)"
+             , ", CAST(N'long' AS nvarchar(max)), CAST('long' AS varchar(max)), CAST(0x03 AS varbinary(max))"
+             ]) []
+      let day = fromGregorian 2024 2 29
+      r `shouldBe`
+        [[ SqlBool True, SqlInt32 2, SqlInt32 3, SqlInt32 4, SqlInt64 5
+         , SqlDouble 1.25, SqlDouble 2.5, SqlRational (-12.345), SqlRational 1.5
+         , SqlRational 12.3456, SqlRational 1.5
+         , SqlByteString "abc", SqlByteString "ab ", SqlString "あい", SqlString "x "
+         , SqlByteString (B.pack [1, 2]), SqlByteString (B.pack [1, 0])
+         , SqlLocalDate day, SqlLocalTimeOfDay (TimeOfDay 1 2 3.5), SqlLocalTime (LocalTime day (TimeOfDay 1 2 3))
+         , SqlLocalTime (LocalTime day (TimeOfDay 1 2 3.1234567)), SqlLocalTime (LocalTime day (TimeOfDay 1 2 0))
+         , SqlString "6f9619ff-8b86-d011-b42d-00c04fc964ff", SqlString "<a/>"
+         , SqlInt32 7, SqlNull
+         , SqlString "long", SqlByteString "long", SqlByteString (B.pack [3])
+         ]]
+
+  describe "statements" $ do
+    it "returns the number of rows affected" $ withTable settings "id int, name nvarchar(50)" $ \c -> do
+      n1 <- run c "INSERT INTO #t VALUES (?, ?), (?, ?)" [toSql (1 :: Int), toSql ("a" :: String), toSql (2 :: Int), SqlNull]
+      n2 <- run c "UPDATE #t SET name = ? WHERE id > ?" [toSql ("b" :: String), toSql (0 :: Int)]
+      n3 <- run c "DELETE FROM #t WHERE id = 1" []
+      (n1, n2, n3) `shouldBe` (2, 2, 1)
+
+    it "executes many" $ withTable settings "id int, name nvarchar(50)" $ \c -> do
+      st <- prepare c "INSERT INTO #t (id, name) VALUES (?, ?)"
+      executeMany st [[toSql i, toSql (show i)] | i <- [1 .. 10 :: Int]]
+      r <- quickQuery' c "SELECT COUNT(*), SUM(id) FROM #t" []
+      r `shouldBe` [[SqlInt32 10, SqlInt32 55]]
+
+    it "inserts NULL into typed columns" $ withTable settings "i int NULL, s nvarchar(10) NULL, d date NULL, b varbinary(10) NULL" $ \c -> do
+      _ <- run c "INSERT INTO #t (i, s, d) VALUES (?, ?, ?)" [SqlNull, SqlNull, SqlNull]
+      r <- quickQuery' c "SELECT i, s, d, b FROM #t" []
+      r `shouldBe` [[SqlNull, SqlNull, SqlNull, SqlNull]]
+      map (map fromSql) r `shouldBe` [[Nothing, Nothing, Nothing, Nothing :: Maybe Int32]]
+
+  describe "transactions" $ do
+    it "commits" $ withDboTable settings "hdbc_mssql_tx" "id int" $ \c -> do
+      _ <- run c "INSERT INTO dbo.hdbc_mssql_tx VALUES (?)" [toSql (1 :: Int)]
+      commit c
+      r <- withConn settings $ \c2 -> quickQuery' c2 "SELECT id FROM dbo.hdbc_mssql_tx" []
+      r `shouldBe` [[SqlInt32 1]]
+
+    it "rolls back" $ withTable settings "id int" $ \c -> do
+      commit c
+      _ <- run c "INSERT INTO #t VALUES (1)" []
+      rollback c
+      r <- quickQuery' c "SELECT COUNT(*) FROM #t" []
+      r `shouldBe` [[SqlInt32 0]]
+
+    it "rolls back with withTransaction" $ withTable settings "id int" $ \c -> do
+      commit c
+      handleSql (\_ -> return ()) $ withTransaction c $ \c' -> do
+        _ <- run c' "INSERT INTO #t VALUES (1)" []
+        throwSqlError (SqlError "" 0 "abort")
+      r <- quickQuery' c "SELECT COUNT(*) FROM #t" []
+      r `shouldBe` [[SqlInt32 0]]
+
+    it "does not commit on disconnect" $ withDboTable settings "hdbc_mssql_tx2" "id int" $ \c -> do
+      withConn settings $ \c2 -> do
+        _ <- run c2 "INSERT INTO dbo.hdbc_mssql_tx2 VALUES (1)" []
+        return ()
+      r <- quickQuery' c "SELECT COUNT(*) FROM dbo.hdbc_mssql_tx2" []
+      r `shouldBe` [[SqlInt32 0]]
+
+  describe "errors" $ do
+    it "throws SqlError with the error number" $ withConn settings $ \c -> do
+      r <- catchSql (quickQuery' c "SELECT * FROM no_such_table" [] >> return Nothing) (return . Just)
+      fmap seNativeError r `shouldBe` Just 208
+      fmap (("no_such_table" `isInfixOf`) . seErrorMsg) r `shouldBe` Just True
+
+    it "keeps the connection usable after an error" $ withConn settings $ \c -> do
+      catchSql (run c "SELECT 1/0" [] >> return ()) (\_ -> return ())
+      r <- quickQuery' c "SELECT ?" [toSql (2 :: Int)]
+      r `shouldBe` [[SqlInt64 2]]
+
+  describe "metadata" $
+    it "lists tables and describes one" $
+      withDboTable settings "hdbc_mssql_meta" "id int NOT NULL, name nvarchar(20) NULL, amount decimal(10,2)" $ \c -> do
+        ts <- getTables c
+        d <- describeTable c "dbo.hdbc_mssql_meta"
+        ts `shouldSatisfy` elem "hdbc_mssql_meta"
+        map fst d `shouldBe` ["id", "name", "amount"]
+        map (colNullable . snd) d `shouldBe` [Just False, Just True, Just True]
+        map (colType . snd) d `shouldBe` [SqlIntegerT, SqlWVarCharT, SqlDecimalT]

@@ -40,10 +40,23 @@ mssql-simple 0.7.2 で raw な結果 API(`nextResultSet`、生の行、rowsAffec
   まず `SqlByteString` で返し、コードページ対応はフェーズ 3。
 - TDS には SQLSTATE がない。`seState` は空、`seNativeError` はエラー番号、`seErrorMsg` はメッセージ。
 
+## フェーズ 1 の実装メモ
+
+- mssql-simple は変更していない。`sql`(パラメータなし: SQL バッチ)と `rpc`(パラメータあり:
+  `executeSqlRequest` による `sp_executesql`)に、トークン列をそのまま受け取る独自の
+  `ResultSet` / `RpcResponseSet` インスタンス(`many item`)を渡し、結果の組み立て
+  (最初の結果セット、DONE の行数の合計、ERROR)は HDBC-mssql 側で行う。
+- `execute` の戻り値: 結果セットがあれば 0、なければ DONE / DONEINPROC の行数の合計。
+- `SqlNull` は NULL の `nvarchar(4000)`。サーバーで確認したところ、暗黙変換できないのは
+  binary / varbinary 列だけだった(`varbinary(1)` や `sql_variant` の NULL ではもっと多くの型で失敗する)。
+- `SqlRational` は有限小数で表せて 38 桁に収まれば `decimal(38, s)`、それ以外は `float`。
+- `getTables` は全スキーマの BASE TABLE の名前(スキーマ名なし)、`describeTable` は
+  `SELECT * FROM <名前> WHERE 1 = 0` の列メタデータ。フェーズ 2 で見直す。
+
 ## フェーズ
 
-- **フェーズ 0**: プロジェクトの骨組み(cabal パッケージ、テスト、CI: GHC 9.2 - 9.12、SQL Server 2017 / 2019 / 2022)。
-- **フェーズ 1**: MVP。`connectMSSQL`、`IConnection` / `Statement`、`?` の書き換え、`SqlValue` 変換、
+- **フェーズ 0**(済): プロジェクトの骨組み(cabal パッケージ、テスト、CI: GHC 9.2 - 9.12、SQL Server 2017 / 2019 / 2022)。
+- **フェーズ 1**(済): MVP。`connectMSSQL`、`IConnection` / `Statement`、`?` の書き換え、`SqlValue` 変換、
   バッファした fetch、トランザクション、`SqlError` への変換。
 - **フェーズ 2**: `getTables` / `describeTable` / `describeResult`、HDBC 共通テスト(HDBC-postgresql などの testsuite)の移植、HRR での動作確認。
 - **フェーズ 3**: varchar のコードページ対応、mssql-simple 0.7.2 によるストリーミング、接続文字列。
