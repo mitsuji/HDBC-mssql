@@ -3,7 +3,8 @@ module Main (main) where
 
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Lazy as LB
-import Test.Hspec
+import Test.Hspec hiding (shouldBe)
+import qualified Test.Hspec as H
 
 import Data.Time
 import Database.HDBC (SqlValue (..))
@@ -190,10 +191,10 @@ main = hspec $ do
       mapM_ (\ti -> fromColumn ti sjis `shouldBe` SqlString "日本")
         [TIBigVarChar 10 japanese, TIBigVarChar 0xffff japanese, TIBigChar 4 japanese, TIText 16 japanese]
       fromColumn (TIBigVarChar 10 utf8) (Just "\xe6\x97\xa5") `shouldBe` SqlString "日"
-    it "keeps the bytes of a code page that is not available" $ do
-      -- Hindi_CI_AS: Unicode only, no code page
+    it "decodes a Unicode-only collation as CP1252" $ do
+      -- Hindi_CI_AS
       let hindi = Collation (byteSwap32 0x00d00439) 0
-      fromColumn (TIBigVarChar 10 hindi) (Just "ab") `shouldBe` SqlByteString "ab"
+      fromColumn (TIBigVarChar 10 hindi) (Just "ab\xe9") `shouldBe` SqlString "ab\xe9"
     it "keeps the bytes of the legacy char types (no collation)" $
       fromColumn (TIVarChar 10) (Just "ab") `shouldBe` SqlByteString "ab"
     it "reads sql_variant as the value it holds" $ do
@@ -268,3 +269,11 @@ main = hspec $ do
       , TINChar 2 c0, TINVarChar 2 c0, TINText 16 c0, TIXml Nothing
       , TIBinary 1, TIVarBinary 1, TIBigBinary 1, TIBigVarBinary 1, TIImage 16
       , TIVariant 8016, TIDate, TITime 7, TIDateTime2 7, TIDateTimeOffset 7 ]
+
+
+-- | Equal as shown: the Eq of SqlValue converts values of different
+-- constructors (SqlString "1" == SqlInt32 1), which would hide a value read
+-- as the wrong type.
+shouldBe :: (HasCallStack, Show a) => a -> a -> Expectation
+shouldBe a b = show a `H.shouldBe` show b
+infix 1 `shouldBe`

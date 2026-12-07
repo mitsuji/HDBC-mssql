@@ -21,7 +21,8 @@ import Data.Time
 import System.Timeout (timeout)
 import System.Environment (lookupEnv)
 import System.Exit (exitSuccess)
-import Test.Hspec
+import Test.Hspec hiding (shouldBe)
+import qualified Test.Hspec as H
 
 import Database.HDBC
 import Database.HDBC.MSSQL
@@ -684,3 +685,11 @@ spec settings = do
     it "fails for a table that does not exist" $ withConn settings $ \c -> do
       describeTable c "no_such_table" `shouldThrow` (\e -> seNativeError e == -1)
       describeTable c "sys.objects; DROP TABLE x --" `shouldThrow` (\e -> seNativeError e == -1)
+
+
+-- | Equal as shown: the Eq of SqlValue converts values of different
+-- constructors (SqlString "1" == SqlInt32 1), which would hide a value read
+-- as the wrong type.
+shouldBe :: (HasCallStack, Show a) => a -> a -> Expectation
+shouldBe a b = show a `H.shouldBe` show b
+infix 1 `shouldBe`
