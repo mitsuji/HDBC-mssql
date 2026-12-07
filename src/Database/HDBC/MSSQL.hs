@@ -21,15 +21,27 @@
 -- Note that a temporary table (@#t@) created in @sp_executesql@ is dropped
 -- at its end: create it without parameters.
 --
--- The whole response of a statement is read when it is executed; the rows
--- of its first result set are returned by 'Database.HDBC.fetchRow'.
+-- Or with a connection string of ADO.NET or ODBC ('connectMSSQLString').
+--
+-- The rows of the first result set of a statement are returned by
+-- 'Database.HDBC.fetchRow'. With mssql-simple 0.7.2 or later they are
+-- streamed: read from the connection as they are fetched (bounded memory),
+-- and the errors of the statement (also of the statements after the
+-- result set in a batch) are thrown when the last row has been fetched or
+-- by 'Database.HDBC.finish'. When another statement runs on the
+-- connection meanwhile, the rest of the rows is read into memory first;
+-- 'Database.HDBC.finish' reads and discards them (the rest of a batch
+-- still runs). With an earlier mssql-simple the whole response is read when
+-- the statement is executed.
 --
 -- Values:
 --
 -- * @nvarchar@, @nchar@, @ntext@ and @xml@ columns are 'Database.HDBC.SqlString';
---   @varchar@, @char@ and @text@ are 'Database.HDBC.SqlByteString' (the bytes
---   in the code page of the collation; 'Database.HDBC.fromSql' to 'String'
---   decodes them as UTF-8).
+--   so are @varchar@, @char@ and @text@, decoded from the code page of their
+--   collation (e.g. CP932 for @Japanese_CI_AS@, UTF-8 for the @_UTF8@
+--   collations; invalid bytes become U+FFFD). They are
+--   'Database.HDBC.SqlByteString' (the bytes) when the code page is not
+--   available on the system (GHC uses iconv on POSIX systems).
 -- * @decimal@, @numeric@ and @money@ are 'Database.HDBC.SqlRational';
 --   @datetime@ and @datetime2@ are 'Database.HDBC.SqlLocalTime';
 --   @datetimeoffset@ is 'Database.HDBC.SqlZonedTime'; @uniqueidentifier@ is
@@ -41,19 +53,37 @@ module Database.HDBC.MSSQL
   ( -- * Connection
     Connection
   , connectMSSQL
+  , connectMSSQLString
+  , parseConnectionString
   , rawConnection
+  , withRawConnection
   , driverName
     -- * Connection settings (from mssql-simple)
   , ConnectSettings (..)
   , defaultConnectSettings
   , Authentication (..)
   , Encrypt (..)
+  , ApplicationIntent (..)
   ) where
 
 import Database.MSSQLServer.Connection ( ConnectSettings (..)
                                        , defaultConnectSettings
                                        , Authentication (..)
                                        , Encrypt (..)
+                                       , ApplicationIntent (..)
                                        )
 
+import Control.Exception (throwIO)
+import Database.HDBC (SqlError (..))
+
 import Database.HDBC.MSSQL.Internal.Connection
+import Database.HDBC.MSSQL.Internal.ConnectionString
+
+-- | Connect with a connection string ('parseConnectionString'); an invalid
+-- one is a 'SqlError' with 'seNativeError' -1.
+--
+-- > conn <- connectMSSQLString "Server=localhost,1433;Database=mydb;User Id=sa;Password=secret;TrustServerCertificate=True"
+connectMSSQLString :: String -> IO Connection
+connectMSSQLString s = case parseConnectionString s of
+  Left e -> throwIO (SqlError "" (-1) ("invalid connection string: " ++ e))
+  Right settings -> connectMSSQL settings

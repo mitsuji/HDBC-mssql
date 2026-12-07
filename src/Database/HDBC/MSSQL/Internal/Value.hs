@@ -27,6 +27,7 @@ import Database.HDBC.ColTypes (SqlColDesc (..), SqlTypeId (..))
 import Database.MSSQLServer.Query.Param (Param (..), ParamValue (..), ToParam (..))
 import Database.Tds.Message
 
+import Database.HDBC.MSSQL.Internal.CodePage (collationCodePage, decodeCodePage)
 import Database.HDBC.MSSQL.Internal.Placeholder (paramName)
 
 
@@ -135,12 +136,12 @@ fromColumn ti rb@(Just bs) = case ti of
   TIGUID -> SqlString $! UUID.toString (dat :: UUID.UUID)
   TIDecimalN _ s -> SqlRational $! bytesDecimal s strict
   TINumericN _ s -> SqlRational $! bytesDecimal s strict
-  -- non-Unicode strings: the bytes in the code page of the collation
+  -- non-Unicode strings, in the code page of the collation
   TIChar _ -> bytes
   TIVarChar _ -> bytes
-  TIBigChar _ _ -> bytes
-  TIBigVarChar _ _ -> bytes
-  TIText _ _ -> bytes
+  TIBigChar _ c -> chars c
+  TIBigVarChar _ c -> chars c
+  TIText _ c -> chars c
   TINChar _ _ -> text
   TINVarChar _ _ -> text
   TINText _ _ -> text
@@ -166,6 +167,9 @@ fromColumn ti rb@(Just bs) = case ti of
     localTime = SqlLocalTime $! dat
     float = SqlDouble $! realToFrac (dat :: Float)
     bytes = SqlByteString $! strict
+    chars c = case decodeCodePage (collationCodePage c) strict of
+      Just t -> SqlString $! T.unpack t
+      Nothing -> bytes
     text = SqlString $! T.unpack (dat :: T.Text)
 
 

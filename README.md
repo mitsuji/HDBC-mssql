@@ -36,11 +36,16 @@ Notes:
 - Statements with parameters run in `sp_executesql` (`?` becomes `@P1`,
   `@P2`, ...); a temporary table created there is dropped at its end, so
   create temporary tables without parameters.
-- The whole response of a statement is read when it is executed; only its
-  first result set is returned.
-- `varchar` / `char` / `text` columns are returned as `SqlByteString` (the
-  bytes in the code page of the collation); `nvarchar` and friends as
-  `SqlString`.
+- Only the first result set of a statement is returned. With mssql-simple
+  0.7.2 or later its rows are streamed (read as they are fetched, in
+  bounded memory); the errors of the statement are thrown after the last
+  row, or by `finish`. When another statement runs on the connection
+  meanwhile, the rest of the rows is read into memory first. With an
+  earlier mssql-simple the whole response is read by `execute`.
+- `varchar` / `char` / `text` columns are decoded from the code page of
+  their collation (CP932 for `Japanese_CI_AS`, UTF-8 for the `_UTF8`
+  collations, ...) into `SqlString`; they are `SqlByteString` when the code
+  page is not available on the system (GHC uses iconv on POSIX systems).
 - `SqlNull` is a NULL `nvarchar`: the server converts it to any column type
   except `binary` / `varbinary`; write `CONVERT(varbinary(max), ?)` there.
 - SQL Server has no SQLSTATE: `seState` is empty, `seNativeError` is the
@@ -48,9 +53,13 @@ Notes:
 - `getTables` lists the user tables: the name alone in the default schema,
   `schema.name` in the others; `describeTable` takes such a name (or
   `#temp`), resolved by the server rather than put in a statement.
-- `rawConnection` gives the mssql-simple connection, to use its API (stored
-  procedures with output parameters, table-valued parameters) in the same
-  session.
+- `rawConnection` / `withRawConnection` give the mssql-simple connection,
+  to use its API (stored procedures with output parameters, table-valued
+  parameters) in the same session; `withRawConnection` first reads the rows
+  still being streamed.
+- `connectMSSQLString` takes a connection string of ADO.NET or ODBC
+  (`Server=tcp:host,1433;Database=mydb;User Id=sa;Password=...;Encrypt=True`).
+  Integrated security, named instances and MARS are not supported.
 
 ## Build and test
 

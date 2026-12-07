@@ -26,10 +26,9 @@ MVP は mssql-simple 0.7.1 のままで作れる。
 | 値の変換 | ms-tds の `Data` / `dataField` から `SqlValue` へ |
 | トランザクション | 接続時に `SET IMPLICIT_TRANSACTIONS ON`、commit は `IF @@TRANCOUNT > 0 COMMIT` |
 
-制約: 応答全体をバッファしてから `fetchRow` で返す(ストリーミングではない)。
-
-mssql-simple 0.7.2 で raw な結果 API(`nextResultSet`、生の行、rowsAffected)を足せば
-ストリーミングにできる(フェーズ 3)。
+制約(フェーズ 1-2): 応答全体をバッファしてから `fetchRow` で返す(ストリーミングではない)。
+フェーズ 3 で mssql-simple 0.7.2 の raw な結果 API(`nextResultSet`、`nextRow`、`rowsAffected`)を使って
+ストリーミングにした(0.7.1 ではバッファのまま)。
 
 ## リスク
 
@@ -37,7 +36,7 @@ mssql-simple 0.7.2 で raw な結果 API(`nextResultSet`、生の行、rowsAffec
 - `SqlNull` を送るときの宣言型(`nvarchar(1)` などで足りるか)。
 - `SqlByteString` は varbinary として送る。
 - ms-tds は varchar を Text にしない(nvarchar のみ)。CP932 などの照合順序に注意。
-  まず `SqlByteString` で返し、コードページ対応はフェーズ 3。
+  まず `SqlByteString` で返し、フェーズ 3 で照合順序のコードページから `SqlString` にした。
 - TDS には SQLSTATE がない。`seState` は空、`seNativeError` はエラー番号、`seErrorMsg` はメッセージ。
 
 ## フェーズ 1 の実装メモ
@@ -68,10 +67,33 @@ mssql-simple 0.7.2 で raw な結果 API(`nextResultSet`、生の行、rowsAffec
   `defineTableFromDB` がコンパイル時に使う処理)、`defineTableDefault` で定義した表への
   INSERT、プレースホルダー付き SELECT、主キーでの UPDATE。依存が大きいのでフラグで分けた。
 
+## フェーズ 3 の実装メモ
+
+- コードページ(`Internal/CodePage.hs`): 照合順序の 4 バイト(リトルエンディアン。ms-tds はビッグエンディアンで
+  読むので入れ替える)の下位 16 ビットが LCID、ビット 26 が UTF-8。SQL 照合順序(SortId ≠ 0)は
+  ソート順のコードページ、`_UTF8` は 65001、Windows 照合順序は LCID の ANSI コードページ
+  (Microsoft の資料から独自に表を作った。FreeTDS は LGPL なので参照していない)。
+  デコードは GHC の `mkTextEncoding "CPnnn//TRANSLIT"`(POSIX では iconv)。CP1255 / CP1258 で
+  iconv が最後の文字を保留するので NUL を足して落とす。GHC 9.4 で作れない CP1258 は表を内蔵
+  (結合文字の合成はしない)。コードページが使えなければ `SqlByteString`。17 の照合順序で確認。
+- ストリーミング(`Internal/Stream.hs`、mssql-simple 0.7.2 以上、CPP で切り替え):
+  - スレッドが `queryMultiple` の中で `nextRow` を読み、行を先読みする(1 MiB まで)。
+    `fetchRow` は溜まった行をまとめて受け取る。1 行ずつスレッドを切り替えると、呼び出し側が
+    bound thread(main など)のとき OS スレッドの切り替えで 1 行 30µs かかった(300 万行で 100 秒 → 13 秒)。
+  - 接続は「ストリーム中の文」を持ち、ほかの要求(別の文、commit など)の前に残りの行をメモリに
+    読む(遅延の `fetchAllRows` もそのまま動く)。`finish` は残りを読み捨てる(バッチの後の文も実行される)。
+    `disconnect` は ATTENTION で取り消す。
+  - サーバーのエラーは最後の行の後(または `finish`)で投げる。
+  - `withRawConnection` はストリーム中の行を読んでから mssql-simple の接続を渡す。
+  - mssql-simple 0.7.x の `readResponse` で ATTENTION 応答の判定が遅延評価になっていて、応答全体の
+    トークンが最後まで保持されていた(300 万行で 935 MB)。0.7.2 で修正。
+- 接続文字列(`Internal/ConnectionString.hs`): ADO.NET / ODBC のキー(大文字小文字・空白を無視)。
+  `{}` と `'` `"` の引用。統合認証、名前付きインスタンス、MARS、未知のキーはエラー。
+
 ## フェーズ
 
 - **フェーズ 0**(済): プロジェクトの骨組み(cabal パッケージ、テスト、CI: GHC 9.2 - 9.12、SQL Server 2017 / 2019 / 2022)。
 - **フェーズ 1**(済): MVP。`connectMSSQL`、`IConnection` / `Statement`、`?` の書き換え、`SqlValue` 変換、
   バッファした fetch、トランザクション、`SqlError` への変換。
 - **フェーズ 2**(済): `getTables` / `describeTable` / `describeResult`、HDBC 共通テスト(HDBC-postgresql などの testsuite)の移植、HRR での動作確認。
-- **フェーズ 3**: varchar のコードページ対応、mssql-simple 0.7.2 によるストリーミング、接続文字列。
+- **フェーズ 3**(済): varchar のコードページ対応、mssql-simple 0.7.2 によるストリーミング、接続文字列。

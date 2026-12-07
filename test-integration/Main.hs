@@ -18,6 +18,8 @@ import Test.Hspec
 
 import Database.HDBC
 import Database.HDBC.MSSQL
+import Database.MSSQLServer.Query (Only (..))
+import qualified Database.MSSQLServer.Query as Q
 
 main :: IO ()
 main = do
@@ -64,6 +66,12 @@ withDboTable settings name cols act = withConn settings $ \c -> do
       return r
     onSqlError a b = catchSql a (\e -> b >> throwSqlError e)
 
+data AuthPair = AuthPair String String
+
+authPair :: Authentication -> AuthPair
+authPair (SqlPassword u p) = AuthPair u p
+authPair _ = AuthPair "" ""
+
 spec :: ConnectSettings -> Spec
 spec settings = do
   describe "connection" $ do
@@ -77,6 +85,18 @@ spec settings = do
       r <- quickQuery' c' "SELECT 1" []
       disconnect c'
       r `shouldBe` [[SqlInt32 1]]
+
+    it "connects with a connection string" $ do
+      let AuthPair u p = authPair (csAuthentication settings)
+          str = "Server=tcp:" ++ csHost settings ++ "," ++ show (csPort settings)
+                ++ ";Database=" ++ csDatabase settings ++ ";User Id=" ++ u ++ ";Password={" ++ concatMap (\ch -> if ch == '}' then "}}" else [ch]) p ++ "}"
+                ++ ";TrustServerCertificate=" ++ (if csTrustServerCertificate settings then "yes" else "no")
+      case parseConnectionString str of
+        Left e -> expectationFailure e
+        Right cs -> bracket (connectMSSQL cs { csCAFile = csCAFile settings }) disconnect $ \c -> do
+          r <- quickQuery' c "SELECT DB_NAME()" []
+          r `shouldBe` [[SqlString (csDatabase settings)]]
+      connectMSSQLString "Server=host\\instance" `shouldThrow` (\e -> seNativeError e == -1)
 
   describe "queries" $ do
     it "returns rows with parameters" $ withConn settings $ \c -> do
@@ -122,7 +142,7 @@ spec settings = do
 
     it "leaves ? in literals and comments" $ withConn settings $ \c -> do
       r <- quickQuery' c "SELECT '?' /* ? */, ? -- ?\n" [toSql (1 :: Int)]
-      r `shouldBe` [[SqlByteString "?", SqlInt64 1]]
+      r `shouldBe` [[SqlString "?", SqlInt64 1]]
 
     it "rejects a wrong number of parameters" $ withConn settings $ \c ->
       quickQuery' c "SELECT ?" [] `shouldThrow` (\e -> seNativeError e == -1)
@@ -181,14 +201,44 @@ spec settings = do
         [[ SqlBool True, SqlInt32 2, SqlInt32 3, SqlInt32 4, SqlInt64 5
          , SqlDouble 1.25, SqlDouble 2.5, SqlRational (-12.345), SqlRational 1.5
          , SqlRational 12.3456, SqlRational 1.5
-         , SqlByteString "abc", SqlByteString "ab ", SqlString "あい", SqlString "x "
+         , SqlString "abc", SqlString "ab ", SqlString "あい", SqlString "x "
          , SqlByteString (B.pack [1, 2]), SqlByteString (B.pack [1, 0])
          , SqlLocalDate day, SqlLocalTimeOfDay (TimeOfDay 1 2 3.5), SqlLocalTime (LocalTime day (TimeOfDay 1 2 3))
          , SqlLocalTime (LocalTime day (TimeOfDay 1 2 3.1234567)), SqlLocalTime (LocalTime day (TimeOfDay 1 2 0))
          , SqlString "6f9619ff-8b86-d011-b42d-00c04fc964ff", SqlString "<a/>"
          , SqlInt32 7, SqlNull
-         , SqlString "long", SqlByteString "long", SqlByteString (B.pack [3])
+         , SqlString "long", SqlString "long", SqlByteString (B.pack [3])
          ]]
+
+    it "decodes non-Unicode strings in the code page of the collation" $ withConn settings $ \c -> do
+      let collations =
+            [ ("SQL_Latin1_General_CP1_CI_AS", "café")           -- SQL collation, 1252
+            , ("SQL_Latin1_General_CP850_CI_AS", "café")
+            , ("Latin1_General_CI_AS", "café")                   -- Windows collation, 1252
+            , ("Japanese_CI_AS", "日本語のテキスト")             -- 932
+            , ("Japanese_XJIS_140_CI_AS", "日本語")
+            , ("Chinese_PRC_CI_AS", "中文")                      -- 936
+            , ("Chinese_Taiwan_Stroke_CI_AS", "中文")            -- 950
+            , ("Korean_Wansung_CI_AS", "한국어")                 -- 949
+            , ("Cyrillic_General_CI_AS", "Привет")               -- 1251
+            , ("Greek_CI_AS", "Γειά")                            -- 1253
+            , ("Polish_CI_AS", "Zażółć")                         -- 1250
+            , ("Turkish_CI_AS", "Işık")                          -- 1254
+            , ("Hebrew_CI_AS", "שלום")                           -- 1255
+            , ("Arabic_CI_AS", "مرحبا")                          -- 1256
+            , ("Thai_CI_AS", "ภาษาไทย")                          -- 874
+            , ("Vietnamese_CI_AS", "Đông")                       -- 1258
+            , ("Latin1_General_100_CI_AS_SC_UTF8", "日本語 café") -- UTF-8
+            ]
+      mapM_ (\(coll, s) -> do
+              r <- quickQuery' c ("SELECT CAST(? COLLATE " ++ coll ++ " AS varchar(100))") [toSql s]
+              (coll, r) `shouldBe` (coll, [[SqlString s]])
+              ) collations
+
+    it "decodes text and varchar(max) columns" $ withTable settings "a text COLLATE Japanese_CI_AS, b varchar(max) COLLATE Cyrillic_General_CI_AS" $ \c -> do
+      _ <- run c "INSERT INTO #t VALUES (?, ?)" [toSql ("テキスト" :: String), toSql (replicate 3000 'Ж')]
+      r <- quickQuery' c "SELECT a, b FROM #t" []
+      r `shouldBe` [[SqlString "テキスト", SqlString (replicate 3000 'Ж')]]
 
   describe "statements" $ do
     it "returns the number of rows affected" $ withTable settings "id int, name nvarchar(50)" $ \c -> do
@@ -208,6 +258,72 @@ spec settings = do
       r <- quickQuery' c "SELECT i, s, d, b FROM #t" []
       r `shouldBe` [[SqlNull, SqlNull, SqlNull, SqlNull]]
       map (map fromSql) r `shouldBe` [[Nothing, Nothing, Nothing, Nothing :: Maybe Int32]]
+
+  describe "result sets" $ do
+    let numbers n = "SELECT TOP (" ++ show (n :: Int) ++ ") CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS int) AS n FROM sys.all_columns a CROSS JOIN sys.all_columns b"
+        int1 r = case r of
+          Just [v] -> fromSql v :: Int
+          _ -> -1
+
+    it "lets other statements run while a result set is being fetched" $ withConn settings $ \c -> do
+      st <- prepare c (numbers 3)
+      _ <- execute st []
+      r1 <- fetchRow st
+      r <- quickQuery' c "SELECT 42" []
+      rest' <- fetchAllRows' st
+      (int1 r1, r, map (map fromSql) rest') `shouldBe` (1, [[SqlInt32 42]], [[2], [3 :: Int]])
+
+    it "reads the rows of lazy fetchAllRows before the next statement" $ withConn settings $ \c -> do
+      st <- prepare c (numbers 1000)
+      _ <- execute st []
+      rows <- fetchAllRows st
+      _ <- quickQuery' c "SELECT 1" []
+      length rows `shouldBe` 1000
+
+    it "finishes a large result set and keeps the connection usable" $ withConn settings $ \c -> do
+      st <- prepare c (numbers 200000)
+      _ <- execute st []
+      rs <- mapM (const (fetchRow st)) [1 .. 3 :: Int]
+      finish st
+      r <- quickQuery' c "SELECT 2" []
+      (map int1 rs, r) `shouldBe` ([1, 2, 3], [[SqlInt32 2]])
+
+    it "runs the rest of a batch when a statement is finished" $ withTable settings "id int" $ \c -> do
+      st <- prepare c "SELECT 1; INSERT INTO #t VALUES (7)"
+      _ <- execute st []
+      finish st
+      r <- quickQuery' c "SELECT id FROM #t" []
+      r `shouldBe` [[SqlInt32 7]]
+
+    it "re-executes a statement whose rows are not all fetched" $ withConn settings $ \c -> do
+      st <- prepare c (numbers 1000)
+      _ <- execute st []
+      _ <- fetchRow st
+      _ <- execute st []
+      rows <- fetchAllRows' st
+      length rows `shouldBe` 1000
+
+    it "throws an error of the request when the rows are fetched" $ withConn settings $ \c -> do
+      st <- prepare c "SELECT 10 / (n - 3) FROM (VALUES (1), (2), (3), (4)) v(n)"
+      (execute st [] >> fetchAllRows' st) `shouldThrow` (\e -> seNativeError e == 8134)
+      r <- quickQuery' c "SELECT 3" []
+      r `shouldBe` [[SqlInt32 3]]
+
+    it "disconnects while a result set is being fetched" $ do
+      c <- connectMSSQL settings
+      st <- prepare c (numbers 200000)
+      _ <- execute st []
+      r <- fetchRow st
+      disconnect c
+      int1 r `shouldBe` 1
+
+    it "uses the connection of mssql-simple while a result set is being fetched" $ withConn settings $ \c -> do
+      st <- prepare c (numbers 3)
+      _ <- execute st []
+      _ <- fetchRow st
+      [Only n] <- withRawConnection c $ \raw -> Q.query_ raw "SELECT 5" :: IO [Only Int]
+      rest' <- fetchAllRows' st
+      (n, length rest') `shouldBe` (5, 2)
 
   describe "transactions" $ do
     it "commits" $ withDboTable settings "hdbc_mssql_tx" "id int" $ \c -> do
