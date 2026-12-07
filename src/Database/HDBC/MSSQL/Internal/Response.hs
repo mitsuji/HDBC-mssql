@@ -8,11 +8,12 @@ module Database.HDBC.MSSQL.Internal.Response
   , summarize
   , throwErrors
   , sqlError
+  , timeoutError
   , driverError
   ) where
 
 import Control.Applicative (many)
-import Control.Exception (throwIO)
+import Control.Exception (handle, throwIO)
 import Control.Monad.Trans.Class (lift)
 import Data.Bits ((.&.))
 import Data.List (intercalate)
@@ -53,10 +54,13 @@ instance RpcQuerySet Rpc where
 -- | Run a statement: a SQL batch without parameters, @sp_executesql@ with
 -- the parameters @\@P1@, @\@P2@, ... otherwise.
 request :: MSSQL.Connection -> String -> [SqlValue] -> IO Response
-request conn stmt [] = do
+request conn stmt ps = handle (\MSSQL.ResponseTimeout -> throwIO timeoutError) (request' conn stmt ps)
+
+request' :: MSSQL.Connection -> String -> [SqlValue] -> IO Response
+request' conn stmt [] = do
   Tokens ts <- sql conn (T.pack stmt)
   return (summarize ts)
-request conn stmt ps = do
+request' conn stmt ps = do
   Tokens ts <- rpc conn (Rpc (executeSqlRequest (T.pack stmt) (zipWith toParam [1 ..] ps)))
   return (summarize ts)
 
@@ -88,6 +92,16 @@ throwErrors :: Response -> IO ()
 throwErrors r = case respErrors r of
   [] -> return ()
   errs -> throwIO (sqlError errs)
+
+-- | The command timeout ('MSSQL.csCommandTimeout') as a 'SqlError': the
+-- request was cancelled. 'seNativeError' is -2 (as in ADO.NET), 'seState'
+-- HYT00 (as in ODBC).
+timeoutError :: SqlError
+timeoutError = SqlError
+  { seState = "HYT00"
+  , seNativeError = -2
+  , seErrorMsg = "command timeout: the request was cancelled"
+  }
 
 -- | The errors of a response as a 'SqlError': the number of the first one
 -- and every message. There is no SQLSTATE in TDS ('seState' is empty).

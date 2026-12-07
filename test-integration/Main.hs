@@ -6,12 +6,19 @@
 -- otherwise the certificate is trusted).
 module Main (main) where
 
-import Control.Exception (bracket)
+import Control.Concurrent (forkIO)
+import Control.Concurrent.MVar
+import Control.Exception (SomeException, bracket, evaluate, try)
+import Control.Monad (forM, forM_)
 import qualified Data.ByteString as B
-import Data.Int (Int32)
-import Data.List (isInfixOf)
+import Data.Int (Int32, Int64)
+import Data.Ratio ((%))
+import Data.Word (Word64)
+import Data.List (intercalate, isInfixOf, sort)
 import Data.Maybe (fromMaybe, isNothing)
+import qualified Data.Text as T
 import Data.Time
+import System.Timeout (timeout)
 import System.Environment (lookupEnv)
 import System.Exit (exitSuccess)
 import Test.Hspec
@@ -20,6 +27,8 @@ import Database.HDBC
 import Database.HDBC.MSSQL
 import Database.MSSQLServer.Query (Only (..))
 import qualified Database.MSSQLServer.Query as Q
+import Database.Tds.Message (MetaColumnData (..), TypeInfo (..))
+import Database.HDBC.MSSQL.Internal.CodePage (collationCodePage)
 
 main :: IO ()
 main = do
@@ -67,6 +76,14 @@ withDboTable settings name cols act = withConn settings $ \c -> do
     onSqlError a b = catchSql a (\e -> b >> throwSqlError e)
 
 data AuthPair = AuthPair String String
+
+zoned :: SqlValue -> Maybe ZonedTime
+zoned (SqlZonedTime z) = Just z
+zoned _ = Nothing
+
+codePage :: TypeInfo -> Maybe Int
+codePage (TIBigVarChar _ co) = Just (fromIntegral (collationCodePage co))
+codePage _ = Nothing
 
 authPair :: Authentication -> AuthPair
 authPair (SqlPassword u p) = AuthPair u p
@@ -240,6 +257,152 @@ spec settings = do
       r <- quickQuery' c "SELECT a, b FROM #t" []
       r `shouldBe` [[SqlString "テキスト", SqlString (replicate 3000 'Ж')]]
 
+  describe "value boundaries" $ do
+    let roundTrip c v = do
+          r <- quickQuery' c "SELECT ?" [v]
+          case r of
+            [[x]] -> return x
+            _ -> fail ("unexpected result: " ++ show r)
+        select c e = do
+          r <- quickQuery' c ("SELECT " ++ e) []
+          case r of
+            [[x]] -> return x
+            _ -> fail ("unexpected result: " ++ show r)
+        n38 = 10 ^ (38 :: Int) - 1 :: Integer
+
+    it "round-trips the limits of the integer types" $ withConn settings $ \c -> do
+      mapM_ (\v -> roundTrip c v >>= (`shouldBe` v))
+        [ SqlInt32 minBound, SqlInt32 maxBound, SqlInt64 minBound, SqlInt64 maxBound ]
+      roundTrip c (SqlWord64 maxBound) >>= (`shouldBe` SqlRational (toRational (maxBound :: Word64)))
+      roundTrip c (SqlInteger (negate n38)) >>= (`shouldBe` SqlRational (fromInteger (negate n38)))
+      mapM_ (\(e, v) -> select c e >>= (`shouldBe` v))
+        [ ("CAST(0 AS tinyint)", SqlInt32 0), ("CAST(255 AS tinyint)", SqlInt32 255)
+        , ("CAST(-32768 AS smallint)", SqlInt32 (-32768)), ("CAST(32767 AS smallint)", SqlInt32 32767)
+        , ("CAST(-2147483648 AS int)", SqlInt32 minBound)
+        , ("CAST(-9223372036854775808 AS bigint)", SqlInt64 (minBound :: Int64))
+        , ("CAST(9223372036854775807 AS bigint)", SqlInt64 (maxBound :: Int64))
+        ]
+
+    it "round-trips the limits of decimal" $ withConn settings $ \c -> do
+      let small = negate n38 % 10 ^ (38 :: Int)
+      mapM_ (\v -> roundTrip c v >>= (`shouldBe` v))
+        [ SqlRational (fromInteger n38), SqlRational (fromInteger (negate n38)), SqlRational small
+        , SqlRational 0, SqlRational (-0.5), SqlRational (1 % 10 ^ (38 :: Int)) ]
+      mapM_ (\(e, v) -> select c e >>= (`shouldBe` v))
+        [ ("CAST('99999999999999999999999999999999999999' AS decimal(38, 0))", SqlRational (fromInteger n38))
+        , ("CAST('-9999999999999999999.9999999999999999999' AS decimal(38, 19))", SqlRational (negate n38 % 10 ^ (19 :: Int)))
+        , ("CAST(-1.5 AS numeric(2, 1))", SqlRational (-1.5))
+        , ("CAST(0 AS decimal(1, 0))", SqlRational 0)
+        ]
+
+    it "reads the limits of money and smallmoney" $ withConn settings $ \c ->
+      mapM_ (\(e, v) -> select c e >>= (`shouldBe` v))
+        [ ("CAST('922337203685477.5807' AS money)", SqlRational 922337203685477.5807)
+        , ("CAST('-922337203685477.5808' AS money)", SqlRational (-922337203685477.5808))
+        , ("CAST('214748.3647' AS smallmoney)", SqlRational 214748.3647)
+        , ("CAST('-214748.3648' AS smallmoney)", SqlRational (-214748.3648))
+        , ("CAST('0.0001' AS money)", SqlRational 0.0001)
+        ]
+
+    it "round-trips the limits of float, empty strings and empty bytes" $ withConn settings $ \c -> do
+      mapM_ (\v -> roundTrip c v >>= (`shouldBe` v))
+        [ SqlDouble 1.7976931348623157e308, SqlDouble (-1.7976931348623157e308)
+        , SqlDouble 2.2250738585072014e-308, SqlDouble 0
+        , SqlString "", SqlByteString B.empty, SqlBool False ]
+      select c "CAST(3.4028235e38 AS real)" >>= (`shouldBe` SqlDouble 3.4028234663852886e38)
+      select c "CAST('' AS varchar(10))" >>= (`shouldBe` SqlString "")
+
+    it "rounds the fractions of datetime2 and time to their precision" $ withConn settings $ \c -> do
+      let day = fromGregorian 2024 1 2
+          fractions = [56, 56.1, 56.12, 56.123, 56.1235, 56.12346, 56.123457, 56.1234567]
+      forM_ (zip [0 :: Int ..] fractions) $ \(p, sec) -> do
+        dt <- select c ("CAST('2024-01-02 12:34:56.1234567' AS datetime2(" ++ show p ++ "))")
+        t <- select c ("CAST('12:34:56.1234567' AS time(" ++ show p ++ "))")
+        dto <- select c ("CAST('2024-01-02 12:34:56.1234567 +09:00' AS datetimeoffset(" ++ show p ++ "))")
+        (p, dt) `shouldBe` (p, SqlLocalTime (LocalTime day (TimeOfDay 12 34 sec)))
+        (p, t) `shouldBe` (p, SqlLocalTimeOfDay (TimeOfDay 12 34 sec))
+        (p, fmap zonedTimeToLocalTime (zoned dto)) `shouldBe` (p, Just (LocalTime day (TimeOfDay 12 34 sec)))
+      -- datetime: in 1/300 s (.997 is 299/300), truncated to picoseconds
+      select c "CAST('2024-01-02 12:34:56.997' AS datetime)" >>= (`shouldBe` SqlLocalTime (LocalTime day (TimeOfDay 12 34 (fromRational (56 + 299 % 300)))))
+      select c "CAST('2024-01-02 12:34:56.999' AS datetime)" >>= (`shouldBe` SqlLocalTime (LocalTime day (TimeOfDay 12 34 57)))
+      select c "CAST('2024-01-02 12:34:29.998' AS smalldatetime)" >>= (`shouldBe` SqlLocalTime (LocalTime day (TimeOfDay 12 34 0)))
+
+    it "round-trips the first and the last day" $ withConn settings $ \c -> do
+      let first = fromGregorian 1 1 1
+          lastDay = fromGregorian 9999 12 31
+          endOfDay = TimeOfDay 23 59 59.9999999
+      mapM_ (\v -> roundTrip c v >>= (`shouldBe` v))
+        [ SqlLocalDate first, SqlLocalDate lastDay
+        , SqlLocalTime (LocalTime first midnight), SqlLocalTime (LocalTime lastDay endOfDay)
+        , SqlLocalTimeOfDay midnight, SqlLocalTimeOfDay endOfDay ]
+      select c "CAST('0001-01-01' AS date)" >>= (`shouldBe` SqlLocalDate first)
+      select c "CAST('9999-12-31 23:59:59.9999999' AS datetime2)" >>= (`shouldBe` SqlLocalTime (LocalTime lastDay endOfDay))
+      select c "CAST('1753-01-01' AS datetime)" >>= (`shouldBe` SqlLocalTime (LocalTime (fromGregorian 1753 1 1) midnight))
+      select c "CAST('9999-12-31 23:59:59.997' AS datetime)" >>= (`shouldBe` SqlLocalTime (LocalTime lastDay (TimeOfDay 23 59 (fromRational (59 + 299 % 300)))))
+      select c "CAST('1900-01-01' AS smalldatetime)" >>= (`shouldBe` SqlLocalTime (LocalTime (fromGregorian 1900 1 1) midnight))
+      select c "CAST('2079-06-06 23:59' AS smalldatetime)" >>= (`shouldBe` SqlLocalTime (LocalTime (fromGregorian 2079 6 6) (TimeOfDay 23 59 0)))
+
+    it "keeps the offset of datetimeoffset" $ withConn settings $ \c -> do
+      forM_ [("+05:45", 345), ("-12:00", -720), ("+14:00", 840), ("+00:00", 0)] $ \(o, mins) -> do
+        v <- select c ("CAST('2024-01-02 03:04:05.1234567 " ++ o ++ "' AS datetimeoffset)")
+        (o, fmap (\z -> (zonedTimeToLocalTime z, timeZoneMinutes (zonedTimeZone z))) (zoned v))
+          `shouldBe` (o, Just (LocalTime (fromGregorian 2024 1 2) (TimeOfDay 3 4 5.1234567), mins))
+        let zt = ZonedTime (LocalTime (fromGregorian 2024 1 2) (TimeOfDay 3 4 5.5)) (minutesToTimeZone mins)
+        r <- roundTrip c (SqlZonedTime zt)
+        (o, fmap (\z -> (zonedTimeToLocalTime z, timeZoneMinutes (zonedTimeZone z))) (zoned r))
+          `shouldBe` (o, Just (zonedTimeToLocalTime zt, mins))
+      v <- select c "CAST('0001-01-01 00:00:00 -14:00' AS datetimeoffset)"
+      fmap zonedTimeToUTC (zoned v) `shouldBe` Just (UTCTime (fromGregorian 1 1 1) 50400)
+
+    it "sends the other time values as numbers and datetimeoffset" $ withConn settings $ \c -> do
+      roundTrip c (SqlPOSIXTime 1700000000.5) >>= (`shouldBe` SqlRational 1700000000.5)
+      roundTrip c (SqlDiffTime 1.25) >>= (`shouldBe` SqlRational 1.25)
+      roundTrip c (SqlEpochTime 1700000000) >>= (`shouldBe` SqlInt64 1700000000)
+      roundTrip c (SqlTimeDiff (-42)) >>= (`shouldBe` SqlInt64 (-42))
+      r <- roundTrip c (SqlZonedLocalTimeOfDay (TimeOfDay 1 2 3) (minutesToTimeZone 330))
+      fmap (\z -> (zonedTimeToLocalTime z, timeZoneMinutes (zonedTimeZone z))) (zoned r)
+        `shouldBe` Just (LocalTime (fromGregorian 1900 1 1) (TimeOfDay 1 2 3), 330)
+      -- the server stores what it is sent
+      r' <- quickQuery' c "SELECT DATEDIFF_BIG(second, '1970-01-01', DATEADD(second, CAST(? AS int), '1970-01-01'))" [SqlEpochTime 86400]
+      r' `shouldBe` [[SqlInt64 86400]]
+
+  describe "collations" $ do
+    let chunksOf n xs = if null xs then [] else take n xs : chunksOf n (drop n xs)
+        -- characters of many scripts: those not in the code page of a
+        -- collation are converted by the server (to '?' or a similar one)
+        sample = "aZ09 éèüßñçåøæœŠšŽžŸ€‚„…†‡‰‹›“”•–—™ ĄąĆćĘęŁłŃńŚśŹźŻż ŐőŰű ĞğİıŞş ЖжЩщЁёЇїЎў ΑαΩωΆά שלוםאת عربيةپچ ไทยกข đĐơƯ ĀāĒēĪī ÅåÄäÖö ¡¿°±²³µ¶·¹º»¼½¾ 日本語カタカナひらがな 中文简体繁體 한국어 ｱｲｳ ①②"
+        lit = "N'" ++ sample ++ "'"
+
+    it "knows the code page of every collation" $ withConn settings $ \c -> do
+      -- the _UTF8 collations are sent as nvarchar (the client does not
+      -- announce UTF-8 support): checked by the next test
+      rows <- quickQuery' c (unwords
+                [ "SELECT name, CAST(COLLATIONPROPERTY(name, 'CodePage') AS int) FROM fn_helpcollations()"
+                , "WHERE COLLATIONPROPERTY(name, 'CodePage') <> 0 AND name NOT LIKE '%[_]UTF8' ORDER BY name" ]) []
+      let colls = [ (fromSql n, fromSql cp) | [n, cp] <- rows ] :: [(String, Int)]
+      wrong <- fmap concat $ forM (chunksOf 500 colls) $ \ch -> do
+        let sel = "SELECT " ++ intercalate ", " [ "CAST('a' COLLATE " ++ n ++ " AS varchar(1))" | (n, _) <- ch ]
+        cols <- withRawConnection c $ \raw ->
+          Q.queryMultiple raw (T.pack sel) [] $ \rs -> fromMaybe [] <$> Q.nextResultSet rs
+        return [ (n, cp, show ti) | ((n, cp), MetaColumnData _ _ ti _ _) <- zip ch cols, codePage ti /= Just cp ]
+      length colls `shouldSatisfy` (> 0)
+      wrong `shouldBe` []
+
+    it "decodes varchar as the server converts it to nvarchar, in every collation" $ withConn settings $ \c -> do
+      rows <- quickQuery' c "SELECT name FROM fn_helpcollations() WHERE COLLATIONPROPERTY(name, 'CodePage') <> 0 ORDER BY name" []
+      let colls = [ fromSql n | [n] <- rows ] :: [String]
+      wrong <- fmap concat $ forM (chunksOf 400 colls) $ \ch -> do
+        let sel = "SELECT " ++ intercalate ", " (concat
+                    [ [ "CAST(" ++ lit ++ " COLLATE " ++ n ++ " AS varchar(400))"
+                      , "CAST(CAST(" ++ lit ++ " COLLATE " ++ n ++ " AS varchar(400)) AS nvarchar(400))" ]
+                    | n <- ch ])
+        r <- quickQuery' c sel []
+        let pairs (a : b : xs) = (a, b) : pairs xs
+            pairs _ = []
+        return [ (n, ours, server) | [row] <- [r], (n, (ours, server)) <- zip ch (pairs row), ours /= server ]
+      length colls `shouldSatisfy` (> 0)
+      wrong `shouldBe` []
+
   describe "statements" $ do
     it "returns the number of rows affected" $ withTable settings "id int, name nvarchar(50)" $ \c -> do
       n1 <- run c "INSERT INTO #t VALUES (?, ?), (?, ?)" [toSql (1 :: Int), toSql ("a" :: String), toSql (2 :: Int), SqlNull]
@@ -324,6 +487,130 @@ spec settings = do
       [Only n] <- withRawConnection c $ \raw -> Q.query_ raw "SELECT 5" :: IO [Only Int]
       rest' <- fetchAllRows' st
       (n, length rest') `shouldBe` (5, 2)
+
+    it "fetches two statements alternately" $ withConn settings $ \c -> do
+      st1 <- prepare c (numbers 5)
+      st2 <- prepare c (numbers 5)
+      _ <- execute st1 []
+      a1 <- fetchRow st1
+      _ <- execute st2 []
+      rs <- forM [1 .. 4 :: Int] $ \_ -> do
+        x <- fetchRow st2
+        y <- fetchRow st1
+        return (int1 x, int1 y)
+      e1 <- fetchRow st1
+      e2 <- fetchRow st2
+      (int1 a1, rs, e1, e2) `shouldBe` (1, [(1, 2), (2, 3), (3, 4), (4, 5)], Nothing, Just [SqlInt32 5])
+
+    it "keeps the rows of a statement when another fails" $ withConn settings $ \c -> do
+      st <- prepare c (numbers 1000)
+      _ <- execute st []
+      _ <- fetchRow st
+      r <- try (quickQuery' c "SELECT * FROM no_such_table" [])
+      either (\e -> seNativeError e) (const 0) r `shouldBe` 208
+      rows <- fetchAllRows' st
+      length rows `shouldBe` 999
+
+    it "serializes the statements of threads on one connection" $ withConn settings $ \c -> do
+      results <- forM [1 .. 8 :: Int] $ \t -> do
+        v <- newEmptyMVar
+        _ <- forkIO $ do
+          r <- try $ forM [1 .. 20 :: Int] $ \i -> do
+            rows <- quickQuery' c (numbers 50) []
+            r' <- quickQuery' c "SELECT ?, ?" [toSql t, toSql i]
+            return (sort (map (map fromSql) rows) == [[n] | n <- [1 .. 50 :: Int]]
+                    && r' == [[SqlInt64 (fromIntegral t), SqlInt64 (fromIntegral i)]])
+          putMVar v (r :: Either SomeException [Bool])
+        return v
+      rs <- timeout 120000000 (mapM takeMVar results)
+      fmap (map (either (Left . show) (Right . and))) rs `shouldBe` Just (replicate 8 (Right True))
+
+    it "reads rows larger than the read-ahead" $ withConn settings $ \c -> do
+      let big = "SELECT n, REPLICATE(CAST(CHAR(64 + n) AS varchar(max)), 2000000) FROM (" ++ numbers 20 ++ ") t ORDER BY n"
+          check rows = [ (fromSql n :: Int, length s', all (== toEnum (64 + fromSql n)) s') | [n, SqlString s'] <- rows ]
+          expected = [ (n, 2000000, True) | n <- [1 .. 20 :: Int] ]
+      st <- prepare c big
+      _ <- execute st []
+      rows <- fetchAllRows' st
+      check rows `shouldBe` expected
+      -- read into memory by another statement
+      _ <- execute st []
+      Just r1 <- fetchRow st
+      _ <- quickQuery' c "SELECT 1" []
+      rows' <- fetchAllRows' st
+      check (r1 : rows') `shouldBe` expected
+
+    it "fetches nothing after finish and finishes twice" $ withConn settings $ \c -> do
+      st <- prepare c (numbers 100)
+      r0 <- fetchRow st
+      finish st
+      _ <- execute st []
+      _ <- fetchRow st
+      finish st
+      finish st
+      r <- fetchRow st
+      names <- getColumnNames st
+      (r0, r, names) `shouldBe` (Nothing, Nothing, ["n"])
+
+    it "fetches after an error of the statement" $ withConn settings $ \c -> do
+      st <- prepare c "SELECT 1 / 0"
+      (execute st [] >> fetchAllRows' st) `shouldThrow` (\e -> seNativeError e == 8134)
+      r <- fetchRow st
+      finish st
+      r `shouldBe` Nothing
+
+    it "is interrupted while fetching and keeps the connection usable" $ withConn settings $ \c -> do
+      -- NOWAIT: the server sends the rows before the delay
+      st <- prepare c "SELECT 1; RAISERROR('', 0, 1) WITH NOWAIT; WAITFOR DELAY '00:00:02'; SELECT 2"
+      _ <- execute st []
+      a <- fetchRow st
+      r <- timeout 300000 (fetchRow st)
+      r' <- quickQuery' c "SELECT 3" []
+      b <- fetchRow st
+      (int1 a, r, r', b) `shouldBe` (1, Nothing, [[SqlInt32 3]], Nothing)
+
+    it "is interrupted while executing and cancels the request" $ withConn settings $ \c -> do
+      forM_ [[], [toSql (1 :: Int)]] $ \ps -> do
+        st <- prepare c (if null ps then "WAITFOR DELAY '00:00:05'; SELECT 1" else "WAITFOR DELAY '00:00:05'; SELECT ?")
+        t0 <- getCurrentTime
+        r <- timeout 300000 (execute st ps)
+        r' <- quickQuery' c "SELECT 4" []
+        t1 <- getCurrentTime
+        (r, r') `shouldBe` (Nothing, [[SqlInt32 4]])
+        diffUTCTime t1 t0 `shouldSatisfy` (< 4)
+
+    it "cancels a request after the command timeout" $ withConn settings { csCommandTimeout = Just 1 } $ \c -> do
+      let isTimeout e = (seState e, seNativeError e) == ("HYT00", -2)
+      t0 <- getCurrentTime
+      run c "WAITFOR DELAY '00:00:05'" [] `shouldThrow` isTimeout
+      runRaw c "WAITFOR DELAY '00:00:05'" `shouldThrow` isTimeout
+      t1 <- getCurrentTime
+      diffUTCTime t1 t0 `shouldSatisfy` (< 8)
+      r1 <- quickQuery' c "SELECT 5" []
+      -- while streaming
+      st <- prepare c "SELECT 1; RAISERROR('', 0, 1) WITH NOWAIT; WAITFOR DELAY '00:00:05'; SELECT 2"
+      _ <- execute st []
+      fetchAllRows' st `shouldThrow` isTimeout
+      r3 <- quickQuery' c "SELECT 6" []
+      (r1, r3) `shouldBe` ([[SqlInt32 5]], [[SqlInt32 6]])
+
+    it "throws when the session is killed while streaming" $ withConn settings $ \c2 -> do
+      c <- connectMSSQL settings
+      [[spid]] <- quickQuery' c "SELECT @@SPID" []
+      st <- prepare c (numbers 200000)
+      _ <- execute st []
+      _ <- fetchRow st
+      k <- try (runRaw c2 ("KILL " ++ show (fromSql spid :: Int)))
+      case k of
+        Left e -> do
+          _ <- try (disconnect c) :: IO (Either SomeException ())
+          pendingWith ("KILL failed: " ++ seErrorMsg e)
+        Right () -> do
+          r <- timeout 30000000 (try (fetchAllRows' st >>= evaluate . length))
+          r' <- timeout 30000000 (try (quickQuery' c "SELECT 1" []))
+          _ <- timeout 30000000 (try (disconnect c) :: IO (Either SomeException ()))
+          fmap (either (const "error" :: SomeException -> String) show) r `shouldBe` Just "error"
+          fmap (either (const "error" :: SomeException -> String) show) r' `shouldBe` Just "error"
 
   describe "transactions" $ do
     it "commits" $ withDboTable settings "hdbc_mssql_tx" "id int" $ \c -> do

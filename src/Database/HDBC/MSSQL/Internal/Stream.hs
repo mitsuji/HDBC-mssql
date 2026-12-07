@@ -27,7 +27,7 @@ import qualified Database.MSSQLServer.Connection as MSSQL
 import qualified Database.MSSQLServer.Query as Q
 import Database.Tds.Message (MetaColumnData, RawBytes)
 
-import Database.HDBC.MSSQL.Internal.Response (sqlError)
+import Database.HDBC.MSSQL.Internal.Response (sqlError, timeoutError)
 import Database.HDBC.MSSQL.Internal.Value (toParam)
 
 
@@ -121,6 +121,7 @@ start raw stmt ps = do
           Left (e :: SomeException)
             | Just Aborted <- fromException e -> Nothing
             | Just se <- fromException e -> Just (toException (sqlError (Q.sqlErrorAll se)))
+            | Just MSSQL.ResponseTimeout <- fromException e -> Just (toException timeoutError)
             | otherwise -> Just e
     st <- readIORef started
     if st

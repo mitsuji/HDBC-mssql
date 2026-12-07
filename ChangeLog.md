@@ -19,3 +19,9 @@
   mssql-simple 0.7.2); `withRawConnection`.
 - Connection strings of ADO.NET / ODBC: `connectMSSQLString`,
   `parseConnectionString`.
+- The command timeout (`csCommandTimeout`) is a `SqlError` (`seNativeError`
+  -2, `seState` HYT00).
+- Tests: conversion of every TDS type and `describeColumn`; the limits of the
+  values; the code pages of every collation of the server; streaming with
+  threads, timeouts, cancellation, a killed session and rows larger than the
+  read-ahead.

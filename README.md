@@ -48,7 +48,9 @@ Notes:
 - `SqlNull` is a NULL `nvarchar`: the server converts it to any column type
   except `binary` / `varbinary`; write `CONVERT(varbinary(max), ?)` there.
 - SQL Server has no SQLSTATE: `seState` is empty, `seNativeError` is the
-  error number.
+  error number. The command timeout (`csCommandTimeout`) cancels the
+  request and is a `SqlError` with `seNativeError` -2 (`seState` `HYT00`);
+  the connection stays usable.
 - `getTables` lists the user tables: the name alone in the default schema,
   `schema.name` in the others; `describeTable` takes such a name (or
   `#temp`), resolved by the server rather than put in a statement.

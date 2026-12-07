@@ -44,10 +44,17 @@
 -- * @decimal@, @numeric@ and @money@ are 'Database.HDBC.SqlRational';
 --   @datetime@ and @datetime2@ are 'Database.HDBC.SqlLocalTime';
 --   @datetimeoffset@ is 'Database.HDBC.SqlZonedTime'; @uniqueidentifier@ is
---   a 'Database.HDBC.SqlString'.
+--   a 'Database.HDBC.SqlString'. @datetime@ is exact (in 1\/300 s: .997 is
+--   0.99666...), truncated to picoseconds.
 -- * 'Database.HDBC.SqlNull' is sent as a NULL @nvarchar@, which the server
 --   converts to the type of the column, except to @binary@ / @varbinary@:
 --   write @CONVERT(varbinary(max), ?)@ there.
+--
+-- Errors are 'Database.HDBC.SqlError's: 'seNativeError' is the error number
+-- of SQL Server ('seState' is empty: there is no SQLSTATE), -1 for the
+-- errors of the driver, and -2 for the command timeout
+-- ('csCommandTimeout'; 'seState' HYT00), which cancels the request (the
+-- connection stays usable).
 module Database.HDBC.MSSQL
   ( -- * Connection
     Connection
