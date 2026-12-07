@@ -248,8 +248,11 @@ spec settings = do
             , ("Latin1_General_100_CI_AS_SC_UTF8", "日本語 café") -- UTF-8
             ]
       mapM_ (\(coll, s) -> do
-              r <- quickQuery' c ("SELECT CAST(? COLLATE " ++ coll ++ " AS varchar(100))") [toSql s]
-              (coll, r) `shouldBe` (coll, [[SqlString s]])
+              -- the collations of the server (no _UTF8 before SQL Server 2019)
+              known <- quickQuery' c "SELECT COUNT(*) FROM fn_helpcollations() WHERE name = ?" [toSql coll]
+              if known /= [[SqlInt32 1]] then return () else do
+                r <- quickQuery' c ("SELECT CAST(? COLLATE " ++ coll ++ " AS varchar(100))") [toSql s]
+                (coll, r) `shouldBe` (coll, [[SqlString s]])
               ) collations
 
     it "decodes text and varchar(max) columns" $ withTable settings "a text COLLATE Japanese_CI_AS, b varchar(max) COLLATE Cyrillic_General_CI_AS" $ \c -> do
