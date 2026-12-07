@@ -15,7 +15,7 @@
 - `varchar` / `char` / `text` are decoded from the code page of their
   collation into `SqlString` (SQL collations by sort order, Windows
   collations by locale, the `_UTF8` collations as UTF-8).
-- With mssql-simple 0.7.2 or later, the rows of a result set are streamed
-  as they are fetched; `withRawConnection`.
+- The rows of a result set are streamed as they are fetched (requires
+  mssql-simple 0.7.2); `withRawConnection`.
 - Connection strings of ADO.NET / ODBC: `connectMSSQLString`,
   `parseConnectionString`.

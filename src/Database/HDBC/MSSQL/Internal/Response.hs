@@ -1,6 +1,7 @@
 {-# LANGUAGE BangPatterns #-}
 -- | Requests and their responses, read whole: the first result set, the
--- number of rows affected and the errors.
+-- number of rows affected and the errors (for the requests of the driver
+-- itself: the server version, transactions, 'Database.HDBC.runRaw').
 module Database.HDBC.MSSQL.Internal.Response
   ( Response (..)
   , request

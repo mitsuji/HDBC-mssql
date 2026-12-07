@@ -28,7 +28,7 @@ MVP は mssql-simple 0.7.1 のままで作れる。
 
 制約(フェーズ 1-2): 応答全体をバッファしてから `fetchRow` で返す(ストリーミングではない)。
 フェーズ 3 で mssql-simple 0.7.2 の raw な結果 API(`nextResultSet`、`nextRow`、`rowsAffected`)を使って
-ストリーミングにした(0.7.1 ではバッファのまま)。
+ストリーミングにした。0.7.2.0 のリリース後、mssql-simple の下限を 0.7.2 に上げてバッファの経路は削除した。
 
 ## リスク
 
@@ -76,7 +76,7 @@ MVP は mssql-simple 0.7.1 のままで作れる。
   デコードは GHC の `mkTextEncoding "CPnnn//TRANSLIT"`(POSIX では iconv)。CP1255 / CP1258 で
   iconv が最後の文字を保留するので NUL を足して落とす。GHC 9.4 で作れない CP1258 は表を内蔵
   (結合文字の合成はしない)。コードページが使えなければ `SqlByteString`。17 の照合順序で確認。
-- ストリーミング(`Internal/Stream.hs`、mssql-simple 0.7.2 以上、CPP で切り替え):
+- ストリーミング(`Internal/Stream.hs`、mssql-simple 0.7.2 以上):
   - スレッドが `queryMultiple` の中で `nextRow` を読み、行を先読みする(1 MiB まで)。
     `fetchRow` は溜まった行をまとめて受け取る。1 行ずつスレッドを切り替えると、呼び出し側が
     bound thread(main など)のとき OS スレッドの切り替えで 1 行 30µs かかった(300 万行で 100 秒 → 13 秒)。
@@ -86,7 +86,7 @@ MVP は mssql-simple 0.7.1 のままで作れる。
   - サーバーのエラーは最後の行の後(または `finish`)で投げる。
   - `withRawConnection` はストリーム中の行を読んでから mssql-simple の接続を渡す。
   - mssql-simple 0.7.x の `readResponse` で ATTENTION 応答の判定が遅延評価になっていて、応答全体の
-    トークンが最後まで保持されていた(300 万行で 935 MB)。0.7.2 で修正。
+    トークンが最後まで保持されていた(300 万行で 935 MB)。0.7.1.1 / 0.7.2.0 で修正。
 - 接続文字列(`Internal/ConnectionString.hs`): ADO.NET / ODBC のキー(大文字小文字・空白を無視)。
   `{}` と `'` `"` の引用。統合認証、名前付きインスタンス、MARS、未知のキーはエラー。
 

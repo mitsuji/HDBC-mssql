@@ -1,11 +1,9 @@
-{-# LANGUAGE CPP #-}
 {-# LANGUAGE ScopedTypeVariables #-}
--- | Running a statement. With mssql-simple 0.7.2 or later the rows of its
--- result set are streamed: a thread reads the response as the rows are
--- fetched. With an earlier mssql-simple the response is read whole.
+-- | Running a statement: the rows of its result set are streamed, a thread
+-- reads the response as the rows are fetched (the raw results of
+-- mssql-simple 0.7.2).
 module Database.HDBC.MSSQL.Internal.Stream
   ( Start (..)
-  , Source (..)
   , Stream
   , End
   , start
@@ -15,38 +13,28 @@ module Database.HDBC.MSSQL.Internal.Stream
   , abort
   ) where
 
-import Control.Exception (SomeException)
-import Database.HDBC (SqlValue)
-import qualified Database.MSSQLServer.Connection as MSSQL
-import Database.Tds.Message (MetaColumnData, RawBytes)
-
-#if MIN_VERSION_mssql_simple(0,7,2)
 import Control.Concurrent (ThreadId, forkIOWithUnmask, myThreadId, throwTo)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
-import Control.Exception (Exception, toException, fromException, throwIO, try, mask_, onException)
+import Control.Exception (Exception, SomeException, toException, fromException, throwIO, try, mask_, onException)
 import Control.Monad (when)
 import qualified Data.ByteString.Lazy as LB
 import Data.IORef
 import qualified Data.Text as T
+
+import Database.HDBC (SqlValue)
+import qualified Database.MSSQLServer.Connection as MSSQL
 import qualified Database.MSSQLServer.Query as Q
+import Database.Tds.Message (MetaColumnData, RawBytes)
 
 import Database.HDBC.MSSQL.Internal.Response (sqlError)
 import Database.HDBC.MSSQL.Internal.Value (toParam)
-#else
-import Database.HDBC.MSSQL.Internal.Response (Response (..), request, throwErrors)
-#endif
 
 
 -- | How a statement started.
 data Start
   = NoResultSet !Integer                  -- ^ the number of rows affected
-  | ResultSet ![MetaColumnData] !Source   -- ^ the first result set
-
--- | The rows of a result set.
-data Source
-  = Buffered ![[RawBytes]]   -- ^ read whole
-  | Streamed !Stream         -- ^ read as they are fetched
+  | ResultSet ![MetaColumnData] !Stream   -- ^ the first result set
 
 -- | The end of a response: the errors of the request, if any (thrown as
 -- 'Database.HDBC.SqlError').
@@ -70,8 +58,6 @@ drain :: Stream -> IO End
 
 -- | Cancel the request (ATTENTION).
 abort :: Stream -> IO End
-
-#if MIN_VERSION_mssql_simple(0,7,2)
 
 -- | A response being read by a thread. The thread reads the rows ahead (up
 -- to 'readAhead' bytes), and they are taken in batches: waking the thread
@@ -113,7 +99,7 @@ start raw stmt ps = do
         Nothing -> Just . toInteger <$> Q.rowsAffected rs
         Just cols -> do
           writeIORef started True
-          putMVar startV (Right (ResultSet cols (Streamed s)))
+          putMVar startV (Right (ResultSet cols s))
           let loop = do
                 m' <- Q.nextRow rs
                 case m' of
@@ -189,24 +175,3 @@ drain s = atomically (writeTVar (sStop s) True) >> discard s
 
 abort s = throwTo (sThread s) Aborted >> discard s
 
-#else
-
--- | No streams with this version of mssql-simple.
-data Stream
-
-instance Eq Stream where
-  _ == _ = True
-
-start raw stmt ps = do
-  r <- request raw stmt ps
-  throwErrors r
-  return $ case respColumns r of
-    Just cols -> ResultSet cols (Buffered (respRows r))
-    Nothing -> NoResultSet (respRowCount r)
-
-next _ = return (Left Nothing)
-rest _ = return ([], Nothing)
-drain _ = return Nothing
-abort _ = return Nothing
-
-#endif

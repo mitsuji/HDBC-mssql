@@ -36,12 +36,11 @@ Notes:
 - Statements with parameters run in `sp_executesql` (`?` becomes `@P1`,
   `@P2`, ...); a temporary table created there is dropped at its end, so
   create temporary tables without parameters.
-- Only the first result set of a statement is returned. With mssql-simple
-  0.7.2 or later its rows are streamed (read as they are fetched, in
-  bounded memory); the errors of the statement are thrown after the last
-  row, or by `finish`. When another statement runs on the connection
-  meanwhile, the rest of the rows is read into memory first. With an
-  earlier mssql-simple the whole response is read by `execute`.
+- Only the first result set of a statement is returned. Its rows are
+  streamed (read as they are fetched, in bounded memory); the errors of the
+  statement are thrown after the last row, or by `finish`. When another
+  statement runs on the connection meanwhile, the rest of the rows is read
+  into memory first.
 - `varchar` / `char` / `text` columns are decoded from the code page of
   their collation (CP932 for `Japanese_CI_AS`, UTF-8 for the `_UTF8`
   collations, ...) into `SqlString`; they are `SqlByteString` when the code

@@ -1,8 +1,4 @@
 {-# LANGUAGE CPP #-}
-#if !MIN_VERSION_mssql_simple(0,7,2)
--- no streams with this version of mssql-simple
-{-# OPTIONS_GHC -Wno-overlapping-patterns #-}
-#endif
 -- | The HDBC connection and statements.
 module Database.HDBC.MSSQL.Internal.Connection
   ( Connection
@@ -200,10 +196,7 @@ newStatement conn stmt = do
             r <- start (connRaw conn) s ps
             case r of
               NoResultSet n -> return (Nothing, n)
-              ResultSet cols (Buffered rows) -> do
-                modifyMVar_ ref (const (return (State cols (InMemory rows Nothing))))
-                return (Nothing, 0)
-              ResultSet cols (Streamed str) -> do
+              ResultSet cols str -> do
                 modifyMVar_ ref (const (return (State cols (Streaming str))))
                 return (Just (Active (suspend str) (cancel str)), 0)
 

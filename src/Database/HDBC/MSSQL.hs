@@ -24,15 +24,14 @@
 -- Or with a connection string of ADO.NET or ODBC ('connectMSSQLString').
 --
 -- The rows of the first result set of a statement are returned by
--- 'Database.HDBC.fetchRow'. With mssql-simple 0.7.2 or later they are
--- streamed: read from the connection as they are fetched (bounded memory),
+-- 'Database.HDBC.fetchRow'. They are streamed: read from the connection
+-- as they are fetched (bounded memory),
 -- and the errors of the statement (also of the statements after the
 -- result set in a batch) are thrown when the last row has been fetched or
 -- by 'Database.HDBC.finish'. When another statement runs on the
 -- connection meanwhile, the rest of the rows is read into memory first;
 -- 'Database.HDBC.finish' reads and discards them (the rest of a batch
--- still runs). With an earlier mssql-simple the whole response is read when
--- the statement is executed.
+-- still runs).
 --
 -- Values:
 --
