@@ -45,6 +45,9 @@ Notes:
   except `binary` / `varbinary`; write `CONVERT(varbinary(max), ?)` there.
 - SQL Server has no SQLSTATE: `seState` is empty, `seNativeError` is the
   error number.
+- `getTables` lists the user tables: the name alone in the default schema,
+  `schema.name` in the others; `describeTable` takes such a name (or
+  `#temp`), resolved by the server rather than put in a statement.
 - `rawConnection` gives the mssql-simple connection, to use its API (stored
   procedures with output parameters, table-valued parameters) in the same
   session.
@@ -61,6 +64,16 @@ The integration tests need a SQL Server, e.g. in docker:
 ```
 docker run -d --name mssql -e ACCEPT_EULA=Y -e 'MSSQL_SA_PASSWORD=Passw0rd!x' -p 1433:1433 mcr.microsoft.com/mssql/server:2022-latest
 MSSQL_HOST=localhost MSSQL_PASSWORD='Passw0rd!x' cabal test HDBC-mssql-integration
+```
+
+The same server runs the tests ported from HDBC-postgresql
+([test-common/](test-common/README.md)) and, with the flag `hrr`, the tests
+with relational-query-HDBC (HRR: its SQL Server schema driver and generated
+queries):
+
+```
+MSSQL_HOST=localhost MSSQL_PASSWORD='Passw0rd!x' cabal test HDBC-mssql-common
+MSSQL_HOST=localhost MSSQL_PASSWORD='Passw0rd!x' cabal test -f hrr HDBC-mssql-hrr
 ```
 
 Set `MSSQL_CA_FILE` to validate the server certificate

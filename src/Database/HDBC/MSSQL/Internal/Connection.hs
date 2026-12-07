@@ -82,20 +82,45 @@ instance IConnection Connection where
   proxiedClientVer = hdbcClientVer
   dbServerVer = connServerVer
   dbTransactionSupport _ = True
-  -- the base tables of every schema, without the schema name
   getTables c = do
-    st <- prepare c "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME"
-    _ <- execute st []
-    rows <- fetchAllRows' st
+    rows <- query c tablesQuery []
     return [ fromSql v | v : _ <- rows ]
-  -- the name is put in the statement as it is (e.g. @dbo.customers@)
   describeTable c name = do
-    st <- prepare c ("SELECT * FROM " ++ name ++ " WHERE 1 = 0")
-    _ <- execute st []
-    d <- describeResult st
-    finish st
-    return d
+    rows <- query c resolveQuery [SqlString name]
+    case rows of
+      [[SqlNull]] -> driverError ("describeTable: no such table: " ++ name)
+      [[v]] -> do
+        st <- prepare c ("SELECT * FROM " ++ fromSql v ++ " WHERE 1 = 0")
+        _ <- execute st []
+        d <- describeResult st
+        finish st
+        return d
+      _ -> driverError ("describeTable: unexpected result for " ++ name)
 
+query :: Connection -> String -> [SqlValue] -> IO [[SqlValue]]
+query c stmt ps = do
+  st <- prepare c stmt
+  _ <- execute st ps
+  fetchAllRows' st
+
+-- | The user tables of every schema: the name alone in the default schema
+-- of the user, @schema.name@ in the others.
+tablesQuery :: String
+tablesQuery = unwords
+  [ "SELECT CASE WHEN s.name = SCHEMA_NAME() THEN t.name ELSE s.name + N'.' + t.name END AS name"
+  , "FROM sys.tables t JOIN sys.schemas s ON t.schema_id = s.schema_id"
+  , "WHERE t.is_ms_shipped = 0 ORDER BY s.name, t.name"
+  ]
+
+-- | The quoted name of a table or view (@[schema].[name]@, @[#temp]@), NULL
+-- when there is none: the name is not put in a statement as it is.
+resolveQuery :: String
+resolveQuery = unwords
+  [ "DECLARE @n nvarchar(4000) = ?;"
+  , "SELECT CASE WHEN LEFT(@n, 1) = N'#'"
+  , "THEN CASE WHEN OBJECT_ID(N'tempdb..' + @n) IS NOT NULL THEN QUOTENAME(@n) END"
+  , "ELSE QUOTENAME(OBJECT_SCHEMA_NAME(OBJECT_ID(@n))) + N'.' + QUOTENAME(OBJECT_NAME(OBJECT_ID(@n))) END"
+  ]
 
 -- | The result of the last execution of a statement.
 data Result = Result ![MetaColumnData] ![[RawBytes]]

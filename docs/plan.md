@@ -50,13 +50,28 @@ mssql-simple 0.7.2 で raw な結果 API(`nextResultSet`、生の行、rowsAffec
 - `SqlNull` は NULL の `nvarchar(4000)`。サーバーで確認したところ、暗黙変換できないのは
   binary / varbinary 列だけだった(`varbinary(1)` や `sql_variant` の NULL ではもっと多くの型で失敗する)。
 - `SqlRational` は有限小数で表せて 38 桁に収まれば `decimal(38, s)`、それ以外は `float`。
-- `getTables` は全スキーマの BASE TABLE の名前(スキーマ名なし)、`describeTable` は
-  `SELECT * FROM <名前> WHERE 1 = 0` の列メタデータ。フェーズ 2 で見直す。
+- `getTables` / `describeTable` はフェーズ 2 で見直した(下記)。
+
+## フェーズ 2 の実装メモ
+
+- `getTables`: `sys.tables` のユーザーテーブル。既定スキーマ(`SCHEMA_NAME()`)は名前だけ、
+  他のスキーマは `schema.name`(同名テーブルの区別と、そのまま `describeTable` や SQL に使えるように)。
+- `describeTable`: 名前をパラメータでサーバーに渡して `OBJECT_ID` と `QUOTENAME` で
+  `[schema].[name]` に解決してから(`#temp` は `tempdb..` で確認して `[#temp]`)、
+  `SELECT * FROM ... WHERE 1 = 0` の列メタデータを返す。名前を文に直接埋め込まないので、
+  存在しない名前や `;` を含む名前は driver のエラー(`seNativeError = -1`)になる。
+- HDBC 共通テスト: HDBC-postgresql 2.5.0.2 の testsrc(HUnit、69 ケース)を test-common/ に移植。
+  変更点は test-common/README.md。SQL Server に interval 型がないので、TimeDiff は秒単位で比較
+  (`SqlRational` から TimeDiff への HDBC の変換が小数を切り捨てるため)。
+- HRR: relational-query-HDBC 0.7.2.1 / relational-query 0.12.3 で確認(`cabal test -f hrr HDBC-mssql-hrr`)。
+  `Database.HDBC.Schema.SQLServer` のスキーマドライバ(列と型、NOT NULL、主キーをカタログから読む:
+  `defineTableFromDB` がコンパイル時に使う処理)、`defineTableDefault` で定義した表への
+  INSERT、プレースホルダー付き SELECT、主キーでの UPDATE。依存が大きいのでフラグで分けた。
 
 ## フェーズ
 
 - **フェーズ 0**(済): プロジェクトの骨組み(cabal パッケージ、テスト、CI: GHC 9.2 - 9.12、SQL Server 2017 / 2019 / 2022)。
 - **フェーズ 1**(済): MVP。`connectMSSQL`、`IConnection` / `Statement`、`?` の書き換え、`SqlValue` 変換、
   バッファした fetch、トランザクション、`SqlError` への変換。
-- **フェーズ 2**: `getTables` / `describeTable` / `describeResult`、HDBC 共通テスト(HDBC-postgresql などの testsuite)の移植、HRR での動作確認。
+- **フェーズ 2**(済): `getTables` / `describeTable` / `describeResult`、HDBC 共通テスト(HDBC-postgresql などの testsuite)の移植、HRR での動作確認。
 - **フェーズ 3**: varchar のコードページ対応、mssql-simple 0.7.2 によるストリーミング、接続文字列。

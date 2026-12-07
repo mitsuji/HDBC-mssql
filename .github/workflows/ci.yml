@@ -100,7 +100,7 @@ jobs:
           restore-keys: cabal-${{ runner.os }}-9.6.7-
 
       - name: Build
-        run: cabal build HDBC-mssql-integration
+        run: cabal build HDBC-mssql-integration HDBC-mssql-common
 
       - name: Wait for SQL Server
         run: |
@@ -117,3 +117,6 @@ jobs:
 
       - name: Integration tests
         run: cabal test HDBC-mssql-integration --test-show-details=direct
+
+      - name: Common HDBC tests (from HDBC-postgresql)
+        run: cabal test HDBC-mssql-common --test-show-details=direct

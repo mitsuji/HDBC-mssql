@@ -249,7 +249,7 @@ spec settings = do
       r <- quickQuery' c "SELECT ?" [toSql (2 :: Int)]
       r `shouldBe` [[SqlInt64 2]]
 
-  describe "metadata" $
+  describe "metadata" $ do
     it "lists tables and describes one" $
       withDboTable settings "hdbc_mssql_meta" "id int NOT NULL, name nvarchar(20) NULL, amount decimal(10,2)" $ \c -> do
         ts <- getTables c
@@ -258,3 +258,23 @@ spec settings = do
         map fst d `shouldBe` ["id", "name", "amount"]
         map (colNullable . snd) d `shouldBe` [Just False, Just True, Just True]
         map (colType . snd) d `shouldBe` [SqlIntegerT, SqlWVarCharT, SqlDecimalT]
+        d' <- describeTable c "hdbc_mssql_meta"
+        map fst d' `shouldBe` ["id", "name", "amount"]
+
+    it "qualifies the tables of other schemas" $ withConn settings $ \c -> do
+      runRaw c "IF SCHEMA_ID('hdbc_mssql_s') IS NULL EXEC('CREATE SCHEMA hdbc_mssql_s')"
+      runRaw c "IF OBJECT_ID('hdbc_mssql_s.t') IS NOT NULL DROP TABLE hdbc_mssql_s.t; CREATE TABLE hdbc_mssql_s.t (x int)"
+      ts <- getTables c
+      d <- describeTable c "hdbc_mssql_s.t"
+      rollback c
+      ts `shouldSatisfy` elem "hdbc_mssql_s.t"
+      map fst d `shouldBe` ["x"]
+
+    it "describes a temporary table" $ withTable settings "a int NOT NULL, b varchar(5)" $ \c -> do
+      d <- describeTable c "#t"
+      map fst d `shouldBe` ["a", "b"]
+      map (colType . snd) d `shouldBe` [SqlIntegerT, SqlVarCharT]
+
+    it "fails for a table that does not exist" $ withConn settings $ \c -> do
+      describeTable c "no_such_table" `shouldThrow` (\e -> seNativeError e == -1)
+      describeTable c "sys.objects; DROP TABLE x --" `shouldThrow` (\e -> seNativeError e == -1)

@@ -20,11 +20,18 @@ copyright:           2019-2026 Takamasa Mitsuji
 build-type:          Simple
 extra-doc-files:     README.md
                      ChangeLog.md
+                     test-common/README.md
+                     test-common/LICENSE.HDBC-postgresql
 tested-with:         GHC == 9.2.8, GHC == 9.4.8, GHC == 9.6.7, GHC == 9.8.4, GHC == 9.10.3, GHC == 9.12.2
 
 source-repository head
   type:     git
   location: https://github.com/mitsuji/HDBC-mssql
+
+flag hrr
+  description: Build the test suite with relational-query-HDBC (HRR)
+  default:     False
+  manual:      True
 
 common warnings
   ghc-options:      -Wall
@@ -77,3 +84,49 @@ test-suite HDBC-mssql-integration
                   , time
                   , hspec        >= 2.7  && < 2.12
   ghc-options:      -threaded -rtsopts -with-rtsopts=-N
+
+-- The tests of HDBC-postgresql (test-common/README.md); needs a SQL Server
+-- as HDBC-mssql-integration (skipped when MSSQL_HOST is not set)
+test-suite HDBC-mssql-common
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test-common
+  main-is:          runtests.hs
+  other-modules:    SpecificDB
+                    SpecificDBTests
+                    TestMisc
+                    TestSbasics
+                    TestTime
+                    TestUtils
+                    Testbasics
+                    Tests
+  default-language: Haskell2010
+  cpp-options:      -DMIN_TIME_15
+  build-depends:    base
+                  , HDBC-mssql
+                  , HDBC
+                  , HUnit         >= 1.6  && < 1.7
+                  , containers
+                  , convertible
+                  , old-time
+                  , time
+  ghc-options:      -threaded
+
+-- relational-query-HDBC with this driver (cabal test -f hrr); needs a SQL
+-- Server as HDBC-mssql-integration (skipped when MSSQL_HOST is not set)
+test-suite HDBC-mssql-hrr
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test-hrr
+  main-is:          Main.hs
+  other-modules:    HrrTable
+  default-language: Haskell2010
+  if !flag(hrr)
+    buildable:      False
+  build-depends:    base
+                  , HDBC-mssql
+                  , HDBC
+                  , relational-query-HDBC >= 0.7.2 && < 0.8
+                  , relational-query      >= 0.12  && < 0.13
+                  , relational-schemas    >= 0.1.8 && < 0.2
+                  , template-haskell
+                  , hspec        >= 2.7  && < 2.12
+  ghc-options:      -threaded
