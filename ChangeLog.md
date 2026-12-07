@@ -1,27 +1,34 @@
 # Changelog for HDBC-mssql
 
-## Unreleased changes
+## 0.1.0.0
 
-- Project skeleton: cabal package, CI (GHC 9.2 - 9.12, SQL Server 2017 / 2019 / 2022).
-- HDBC driver: `connectMSSQL`, `IConnection` (transactions with
-  `SET IMPLICIT_TRANSACTIONS ON`, `getTables`, `describeTable`), statements
-  with `?` placeholders (sent with `sp_executesql`), conversion of every
-  TDS type to `SqlValue`, `describeResult`, server errors as `SqlError`.
-- `getTables` with the schema name outside the default schema;
-  `describeTable` resolves the name on the server (`OBJECT_ID`,
-  `QUOTENAME`), also for temporary tables.
-- Tests: the HDBC tests of HDBC-postgresql (test-common/), and
-  relational-query-HDBC with this driver (flag `hrr`).
-- `varchar` / `char` / `text` are decoded from the code page of their
-  collation into `SqlString` (SQL collations by sort order, Windows
-  collations by locale, the `_UTF8` collations as UTF-8).
-- The rows of a result set are streamed as they are fetched (requires
-  mssql-simple 0.7.2); `withRawConnection`.
-- Connection strings of ADO.NET / ODBC: `connectMSSQLString`,
-  `parseConnectionString`.
-- The command timeout (`csCommandTimeout`) is a `SqlError` (`seNativeError`
-  -2, `seState` HYT00).
-- Tests: conversion of every TDS type and `describeColumn`; the limits of the
-  values; the code pages of every collation of the server; streaming with
-  threads, timeouts, cancellation, a killed session and rows larger than the
-  read-ahead.
+First release: a Microsoft SQL Server driver for HDBC, built on
+mssql-simple (>= 0.7.2) and ms-tds, without ODBC.
+
+- Connection: `connectMSSQL` with the settings of mssql-simple (TLS with
+  certificate validation, TDS 8.0 strict encryption, Microsoft Entra ID
+  tokens, command timeout), or `connectMSSQLString` with a connection
+  string of ADO.NET / ODBC (`parseConnectionString`).
+- Transactions as HDBC requires: `SET IMPLICIT_TRANSACTIONS ON`, `commit`,
+  `rollback`; disconnecting rolls back what is not committed.
+- Statements with `?` placeholders, sent with `sp_executesql` (a SQL batch
+  without parameters); `execute`, `executeMany`, `run`, `runRaw`.
+- Results: the rows of the first result set are streamed as they are
+  fetched (bounded memory); another statement on the connection meanwhile
+  reads the rest into memory first; `finish` discards it (the rest of a
+  batch still runs). `describeResult` / `getColumnNames`.
+- Values: every TDS type to `SqlValue`; `varchar` / `char` / `text` are
+  decoded from the code page of their collation (SQL collations by sort
+  order, Windows collations by locale, the `_UTF8` collations as UTF-8).
+- Errors are `SqlError`s: the error number of SQL Server in
+  `seNativeError`, -1 for the errors of the driver, -2 for the command
+  timeout (`seState` HYT00), which cancels the request.
+- Metadata: `getTables` (the schema name outside the default schema),
+  `describeTable` (the name resolved by the server, also `#temp`).
+- `rawConnection` / `withRawConnection`: the mssql-simple connection, for
+  its API (stored procedures with output parameters, table-valued
+  parameters) in the same session.
+- Tests: unit tests; integration tests with a SQL Server (values and their
+  limits, every collation of the server, streaming with threads, timeouts
+  and cancellation); the HDBC tests of HDBC-postgresql; relational-query-HDBC
+  with this driver (flag `hrr`).
