@@ -50,6 +50,15 @@
 --   converts to the type of the column, except to @binary@ / @varbinary@:
 --   write @CONVERT(varbinary(max), ?)@ there.
 --
+-- The value generated for an @IDENTITY@ column by an @INSERT@ is returned by
+-- 'lastInsertId' when the connection is made with 'optLastInsertId' (e.g.
+-- after an @INSERT@ made by HRR (relational-query-HDBC), which cannot add
+-- @OUTPUT INSERTED.id@ to it):
+--
+-- > conn <- connectMSSQLWith defaultOptions { optLastInsertId = True } settings
+-- > _ <- run conn "INSERT INTO customers (name) VALUES (?)" [toSql "Alice"]
+-- > Just i <- lastInsertId conn
+--
 -- Errors are 'Database.HDBC.SqlError's: 'seNativeError' is the error number
 -- of SQL Server ('seState' is empty: there is no SQLSTATE), -1 for the
 -- errors of the driver, and -2 for the command timeout
@@ -60,6 +69,10 @@ module Database.HDBC.MSSQL
     Connection
   , connectMSSQL
   , connectMSSQLString
+  , connectMSSQLWith
+  , Options (..)
+  , defaultOptions
+  , lastInsertId
   , parseConnectionString
   , rawConnection
   , withRawConnection

@@ -15,3 +15,4 @@ $(defineTableDefault config "dbo" "hrr_t"
     , ("amount", [t| Double |])
     ]
     [''Show, ''Eq, ''Generic] [0] (Just 0))
+

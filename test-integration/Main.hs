@@ -616,6 +616,70 @@ spec settings = do
           fmap (either (const "error" :: SomeException -> String) show) r `shouldBe` Just "error"
           fmap (either (const "error" :: SomeException -> String) show) r' `shouldBe` Just "error"
 
+  describe "lastInsertId" $ do
+    let withIdTable cols act = bracket (connectMSSQLWith defaultOptions { optLastInsertId = True } settings) disconnect $ \c -> do
+          runRaw c ("CREATE TABLE #t (" ++ cols ++ ")")
+          act c
+        idCols = "id int IDENTITY(1,1) PRIMARY KEY, name nvarchar(20)"
+    it "is the identity value of the last INSERT" $ withIdTable idCols $ \c -> do
+      lastInsertId c `shouldReturn` Nothing
+      n <- run c "INSERT INTO #t (name) VALUES (?)" [toSql ("a" :: String)]
+      n `shouldBe` 1
+      lastInsertId c `shouldReturn` Just 1
+      _ <- run c "INSERT INTO #t (name) VALUES (?)" [toSql ("b" :: String)]
+      lastInsertId c `shouldReturn` Just 2
+      quickQuery' c "SELECT id, name FROM #t ORDER BY id" [] `shouldReturn`
+        [[SqlInt32 1, SqlString "a"], [SqlInt32 2, SqlString "b"]]
+    it "is kept by the statements that are not INSERTs" $ withIdTable idCols $ \c -> do
+      _ <- run c "INSERT INTO #t (name) VALUES (?)" [toSql ("a" :: String)]
+      _ <- run c "UPDATE #t SET name = ? WHERE id = 1" [toSql ("b" :: String)]
+      _ <- quickQuery' c "SELECT * FROM #t" []
+      lastInsertId c `shouldReturn` Just 1
+    it "works without parameters, after comments, with a line comment at the end" $ withIdTable idCols $ \c -> do
+      n <- run c "/* add */ -- a row\n insert #t (name) VALUES (N'a') -- the end" []
+      n `shouldBe` 1
+      lastInsertId c `shouldReturn` Just 1
+      st <- prepare c "INSERT INTO #t (name) VALUES (N'b')"
+      executeRaw st
+      lastInsertId c `shouldReturn` Just 2
+    it "is the last value of an INSERT of several rows, and of executeMany" $ withIdTable idCols $ \c -> do
+      n <- run c "INSERT INTO #t (name) VALUES (?), (?), (?)" (map toSql ["a", "b", "c" :: String])
+      n `shouldBe` 3
+      lastInsertId c `shouldReturn` Just 3
+      st <- prepare c "INSERT INTO #t (name) VALUES (?)"
+      executeMany st [[toSql ("d" :: String)], [toSql ("e" :: String)]]
+      lastInsertId c `shouldReturn` Just 5
+    it "keeps the rows of INSERT ... OUTPUT" $ withIdTable idCols $ \c -> do
+      st <- prepare c "INSERT INTO #t (name) OUTPUT INSERTED.id, INSERTED.name VALUES (?), (?)"
+      _ <- execute st (map toSql ["a", "b" :: String])
+      r1 <- fetchRow st
+      lastInsertId c `shouldReturn` Just 2  -- the rest of the rows is read first
+      r2 <- fetchRow st
+      r3 <- fetchRow st
+      (r1, r2, r3) `shouldBe` (Just [SqlInt32 1, SqlString "a"], Just [SqlInt32 2, SqlString "b"], Nothing)
+    it "reads a numeric(38, 0) identity" $ withIdTable "id numeric(38, 0) IDENTITY(100000000000000000000000000000000000, 1), a int" $ \c -> do
+      _ <- run c "INSERT INTO #t (a) VALUES (?)" [toSql (1 :: Int)]
+      lastInsertId c `shouldReturn` Just 100000000000000000000000000000000000
+    it "is Nothing for a table without IDENTITY, and after a failed INSERT" $ withIdTable "id int PRIMARY KEY" $ \c -> do
+      _ <- run c "INSERT INTO #t (id) VALUES (?)" [toSql (1 :: Int)]
+      lastInsertId c `shouldReturn` Nothing
+      runRaw c "CREATE TABLE #u (id int IDENTITY(1,1) PRIMARY KEY, a int UNIQUE)"
+      _ <- run c "INSERT INTO #u (a) VALUES (?)" [toSql (1 :: Int)]
+      lastInsertId c `shouldReturn` Just 1
+      r <- try (run c "INSERT INTO #u (a) VALUES (?)" [toSql (1 :: Int)])
+      either (\e -> seNativeError e) (const 0) r `shouldBe` 2627
+      lastInsertId c `shouldReturn` Nothing
+    it "is kept by a clone" $ withIdTable idCols $ \c -> do
+      c2 <- clone c
+      runRaw c2 "CREATE TABLE #t (id int IDENTITY(7,1), a int)"
+      _ <- run c2 "INSERT INTO #t (a) VALUES (?)" [toSql (1 :: Int)]
+      lastInsertId c2 `shouldReturn` Just 7
+      disconnect c2
+    it "is Nothing when the option is off" $ withTable settings idCols $ \c -> do
+      n <- run c "INSERT INTO #t (name) VALUES (?)" [toSql ("a" :: String)]
+      n `shouldBe` 1
+      lastInsertId c `shouldReturn` Nothing
+
   describe "transactions" $ do
     it "commits" $ withDboTable settings "hdbc_mssql_tx" "id int" $ \c -> do
       _ <- run c "INSERT INTO dbo.hdbc_mssql_tx VALUES (?)" [toSql (1 :: Int)]

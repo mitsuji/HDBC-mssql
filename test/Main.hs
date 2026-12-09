@@ -44,6 +44,29 @@ main = hspec $ do
     it "keeps an unterminated literal" $
       convertPlaceholders "SELECT 'abc?" `shouldBe` ("SELECT 'abc?", 0)
 
+  describe "isInsert" $ do
+    it "is the first word, in any case" $ do
+      isInsert "INSERT INTO t VALUES (1)" `shouldBe` True
+      isInsert "insert t (a) values (?)" `shouldBe` True
+      isInsert "Insert\tINTO t DEFAULT VALUES" `shouldBe` True
+      isInsert "INSERT" `shouldBe` True
+    it "skips white space, semicolons and comments" $ do
+      isInsert "  \n; INSERT INTO t VALUES (1)" `shouldBe` True
+      isInsert "-- add a row\nINSERT INTO t VALUES (1)" `shouldBe` True
+      isInsert "/* a /* nested */ comment */ INSERT INTO t VALUES (1)" `shouldBe` True
+    it "is not another statement" $ do
+      isInsert "SELECT 'INSERT'" `shouldBe` False
+      isInsert "UPDATE t SET a = 1" `shouldBe` False
+      isInsert "INSERTED" `shouldBe` False
+      isInsert "insert_rows" `shouldBe` False
+      isInsert "-- INSERT\nSELECT 1" `shouldBe` False
+      isInsert "/* INSERT */ SELECT 1" `shouldBe` False
+      isInsert "" `shouldBe` False
+
+  describe "defaultOptions" $
+    it "does not keep the identity values" $
+      optLastInsertId defaultOptions `shouldBe` False
+
   describe "decimal values" $ do
     it "round-trips" $
       mapM_ (\n -> bytesDecimal 0 (decimalBytes 16 n) `shouldBe` fromInteger n)
