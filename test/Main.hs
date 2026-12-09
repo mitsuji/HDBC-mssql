@@ -64,8 +64,9 @@ main = hspec $ do
       isInsert "" `shouldBe` False
 
   describe "defaultOptions" $
-    it "does not keep the identity values" $
+    it "does not keep the identity values, and is not in autocommit mode" $ do
       optLastInsertId defaultOptions `shouldBe` False
+      optAutoCommit defaultOptions `shouldBe` False
 
   describe "decimal values" $ do
     it "round-trips" $

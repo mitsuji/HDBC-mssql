@@ -29,7 +29,11 @@ main = do
 Notes:
 
 - The connection is not in autocommit mode (`SET IMPLICIT_TRANSACTIONS ON`):
-  call `commit`. Disconnecting rolls back what is not committed.
+  call `commit`, also after a `SELECT` of a table alone (the transaction stays open
+  until then). Disconnecting rolls back what is not committed. With
+  `connectMSSQLWith defaultOptions { optAutoCommit = True }`, each statement
+  is committed when it ends, and `inTransaction` / `beginTransaction` run
+  several in one transaction.
 - Statements with parameters run in `sp_executesql` (`?` becomes `@P1`,
   `@P2`, ...); a temporary table created there is dropped at its end, so
   create temporary tables without parameters.

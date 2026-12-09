@@ -709,6 +709,66 @@ spec settings = do
       r <- quickQuery' c "SELECT COUNT(*) FROM dbo.hdbc_mssql_tx2" []
       r `shouldBe` [[SqlInt32 0]]
 
+  describe "optAutoCommit" $ do
+    let auto = connectMSSQLWith defaultOptions { optAutoCommit = True } settings
+        withAuto = bracket auto disconnect
+        tranCount c = quickQuery' c "SELECT @@TRANCOUNT" []
+    it "is off by default: a SELECT of a table starts a transaction" $ withConn settings $ \c -> do
+      _ <- quickQuery' c "SELECT COUNT(*) FROM sys.objects" []
+      tranCount c `shouldReturn` [[SqlInt32 1]]
+    it "leaves no transaction open after a statement" $ withAuto $ \c -> do
+      _ <- quickQuery' c "SELECT COUNT(*) FROM sys.objects" []
+      tranCount c `shouldReturn` [[SqlInt32 0]]
+    it "commits each statement" $ withDboTable settings "hdbc_mssql_auto" "id int" $ \c0 -> do
+      commit c0
+      withAuto $ \c -> do
+        _ <- run c "INSERT INTO dbo.hdbc_mssql_auto VALUES (?)" [toSql (1 :: Int)]
+        return ()
+      r <- quickQuery' c0 "SELECT id FROM dbo.hdbc_mssql_auto" []
+      r `shouldBe` [[SqlInt32 1]]
+    it "runs statements in a transaction with beginTransaction, commit and rollback" $ withAuto $ \c -> do
+      runRaw c "CREATE TABLE #t (id int)"
+      beginTransaction c
+      _ <- run c "INSERT INTO #t VALUES (?)" [toSql (1 :: Int)]
+      tranCount c `shouldReturn` [[SqlInt32 1]]
+      rollback c
+      tranCount c `shouldReturn` [[SqlInt32 0]]
+      beginTransaction c
+      _ <- run c "INSERT INTO #t VALUES (?)" [toSql (2 :: Int)]
+      commit c
+      quickQuery' c "SELECT id FROM #t" [] `shouldReturn` [[SqlInt32 2]]
+    it "commits with inTransaction, and rolls back when it throws" $ withAuto $ \c -> do
+      runRaw c "CREATE TABLE #t (id int)"
+      r <- inTransaction c $ \c' -> run c' "INSERT INTO #t VALUES (?), (?)" [toSql (1 :: Int), toSql (2 :: Int)]
+      r `shouldBe` 2
+      handleSql (\_ -> return ()) $ inTransaction c $ \c' -> do
+        _ <- run c' "INSERT INTO #t VALUES (3)" []
+        throwSqlError (SqlError "" 0 "abort")
+      quickQuery' c "SELECT id FROM #t ORDER BY id" [] `shouldReturn` [[SqlInt32 1], [SqlInt32 2]]
+      tranCount c `shouldReturn` [[SqlInt32 0]]
+    it "does not nest beginTransaction" $ withAuto $ \c -> do
+      beginTransaction c
+      beginTransaction c
+      tranCount c `shouldReturn` [[SqlInt32 1]]
+      rollback c
+      tranCount c `shouldReturn` [[SqlInt32 0]]
+    it "beginTransaction does nothing without optAutoCommit" $ withConn settings $ \c -> do
+      beginTransaction c
+      tranCount c `shouldReturn` [[SqlInt32 0]]
+      _ <- quickQuery' c "SELECT COUNT(*) FROM sys.objects" []
+      beginTransaction c
+      tranCount c `shouldReturn` [[SqlInt32 1]]
+      rollback c
+      tranCount c `shouldReturn` [[SqlInt32 0]]
+    it "is kept by a clone, and works with optLastInsertId" $
+      bracket (connectMSSQLWith defaultOptions { optAutoCommit = True, optLastInsertId = True } settings) disconnect $ \c0 -> do
+        c <- clone c0
+        runRaw c "CREATE TABLE #t (id int IDENTITY(1,1), a int)"
+        _ <- run c "INSERT INTO #t (a) VALUES (?)" [toSql (1 :: Int)]
+        lastInsertId c `shouldReturn` Just 1
+        tranCount c `shouldReturn` [[SqlInt32 0]]
+        disconnect c
+
   describe "errors" $ do
     it "throws SqlError with the error number" $ withConn settings $ \c -> do
       r <- catchSql (quickQuery' c "SELECT * FROM no_such_table" [] >> return Nothing) (return . Just)
