@@ -58,6 +58,12 @@ Notes:
 - `connectMSSQLString` takes a connection string of ADO.NET or ODBC
   (`Server=tcp:host,1433;Database=mydb;User Id=sa;Password=...;Encrypt=True`).
   Integrated security, named instances and MARS are not supported.
+- `lastInsertId` gives the value generated for the `IDENTITY` column by the
+  last `INSERT` (e.g. one made by HRR), when the connection is made with
+  `connectMSSQLWith defaultOptions { optLastInsertId = True }`. It is
+  `SCOPE_IDENTITY()`, read in the same request: a separate
+  `SELECT SCOPE_IDENTITY()` sees nothing, as `sp_executesql` is another
+  scope.
 
 ## Build and test
 

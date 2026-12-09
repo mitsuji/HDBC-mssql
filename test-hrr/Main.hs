@@ -21,6 +21,7 @@ import Database.HDBC.Schema.SQLServer (driverSQLServer)
 import Database.Relational hiding (id')
 
 import HrrTable
+import qualified HrrIdTable as U
 
 main :: IO ()
 main = do
@@ -49,6 +50,16 @@ withTable settings act = bracket (connectMSSQL settings) disconnect $ \c -> do
   commit c
   r <- act c
   runRaw c "DROP TABLE dbo.hrr_t"
+  commit c
+  return r
+
+withIdentityTable :: ConnectSettings -> (Connection -> IO a) -> IO a
+withIdentityTable settings act = bracket (connectMSSQLWith defaultOptions { optLastInsertId = True } settings) disconnect $ \c -> do
+  runRaw c "IF OBJECT_ID('dbo.hrr_u') IS NOT NULL DROP TABLE dbo.hrr_u"
+  runRaw c "CREATE TABLE dbo.hrr_u (id int IDENTITY(1,1) PRIMARY KEY, name nvarchar(50) NOT NULL)"
+  commit c
+  r <- act c
+  runRaw c "DROP TABLE dbo.hrr_u"
   commit c
   return r
 
@@ -97,3 +108,13 @@ spec settings = do
       commit c
       n `shouldBe` 1
       runQuery' c (relationalQuery byId) 1 >>= (`shouldBe` [HrrT 1 "A" (Just "x") 9])
+
+  describe "lastInsertId" $
+    it "is the IDENTITY value of an INSERT of HRR" $ withIdentityTable settings $ \c -> do
+      n1 <- runInsert c (derivedInsert U.name') "a"
+      i1 <- lastInsertId c
+      n2 <- runInsert c (derivedInsert U.name') "b"
+      i2 <- lastInsertId c
+      commit c
+      (n1, i1, n2, i2) `shouldBe` (1, Just 1, 1, Just 2)
+      runQuery' c (relationalQuery U.hrrU) () >>= (`shouldBe` [U.HrrU 1 "a", U.HrrU 2 "b"])

@@ -3,7 +3,10 @@
 module Database.HDBC.MSSQL.Internal.Placeholder
   ( convertPlaceholders
   , paramName
+  , isInsert
   ) where
+
+import Data.Char (isAlphaNum, isSpace, toUpper)
 
 -- | Replace each @?@ outside string literals, quoted identifiers and
 -- comments with @\@P1@, @\@P2@, ...; the result and the number of
@@ -54,3 +57,22 @@ convertPlaceholders = go 0
 -- | The name of the n-th parameter (from 1): @\@P1@.
 paramName :: Int -> String
 paramName i = "@P" ++ show i
+
+-- | Whether a statement is an @INSERT@: its first word, after white space,
+-- semicolons and comments.
+isInsert :: String -> Bool
+isInsert s = case s of
+  c : rest | isSpace c || c == ';' -> isInsert rest
+  '-' : '-' : rest -> isInsert (dropWhile (/= '\n') rest)
+  '/' : '*' : rest -> isInsert (afterComment (1 :: Int) rest)
+  _ -> let (w, rest) = splitAt 6 s
+       in map toUpper w == "INSERT" && case rest of
+            c : _ -> not (isAlphaNum c || c == '_' || c == '@' || c == '#' || c == '$')
+            [] -> True
+  where
+    afterComment depth t = case t of
+      [] -> []
+      '*' : '/' : rest | depth == 1 -> rest
+                       | otherwise -> afterComment (depth - 1) rest
+      '/' : '*' : rest -> afterComment (depth + 1) rest
+      _ : rest -> afterComment depth rest

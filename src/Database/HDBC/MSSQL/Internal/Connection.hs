@@ -3,25 +3,34 @@
 module Database.HDBC.MSSQL.Internal.Connection
   ( Connection
   , connectMSSQL
+  , Options (..)
+  , defaultOptions
+  , connectMSSQLWith
+  , lastInsertId
   , rawConnection
   , withRawConnection
   , driverName
   ) where
 
 import Control.Concurrent.MVar
-import Control.Exception (mask, mask_, onException, throwIO)
+import Control.Exception (SomeException, mask, mask_, onException, throwIO, try)
 import Control.Monad (void, unless)
+import Data.IORef
+import qualified Data.Text as T
+import Text.Read (readMaybe)
 
 import Database.HDBC (IConnection (..), SqlValue (..), fromSql, fetchAllRows')
 import Database.HDBC.ColTypes (SqlColDesc)
 import Database.HDBC.Statement (Statement (..))
 import qualified Database.MSSQLServer.Connection as MSSQL
+import qualified Database.MSSQLServer.Query as Q
+import Database.MSSQLServer.Query.Param (Param (..))
 import Database.Tds.Message (MetaColumnData (..), RawBytes)
 
-import Database.HDBC.MSSQL.Internal.Placeholder (convertPlaceholders)
+import Database.HDBC.MSSQL.Internal.Placeholder (convertPlaceholders, isInsert)
 import Database.HDBC.MSSQL.Internal.Response
 import Database.HDBC.MSSQL.Internal.Stream
-import Database.HDBC.MSSQL.Internal.Value (fromColumn, describeColumn)
+import Database.HDBC.MSSQL.Internal.Value (fromColumn, describeColumn, toParam, toParamValue')
 
 
 -- | A connection to SQL Server.
@@ -32,7 +41,25 @@ data Connection = Connection
   , connActive     :: !(MVar (Maybe Active))
     -- ^ the statement whose result set is being streamed, if any; also the
     -- lock of the requests of this driver
+  , connOptions    :: !Options
+  , connLastId     :: !(IORef (Maybe Integer))
+    -- ^ the identity value of the last @INSERT@ ('optLastInsertId')
   }
+
+-- | Options of the driver.
+data Options = Options
+  { optLastInsertId :: !Bool
+    -- ^ Keep the value generated for the @IDENTITY@ column by each @INSERT@
+    -- statement, for 'lastInsertId'. @SCOPE_IDENTITY()@ is read in the
+    -- same request (an output parameter of @sp_executesql@): a statement
+    -- whose first word is @INSERT@ is sent with
+    -- @SET \@hdbc_mssql_identity = SCOPE_IDENTITY()@ after it (with
+    -- @SET NOCOUNT ON@, which ends with @sp_executesql@).
+  } deriving (Show, Eq)
+
+-- | The default options: 'optLastInsertId' is off.
+defaultOptions :: Options
+defaultOptions = Options { optLastInsertId = False }
 
 -- | A statement whose result set is being streamed: the response must be
 -- read (or cancelled) before the next request.
@@ -52,7 +79,13 @@ driverName = "mssql"
 -- lasts until 'commit' or 'rollback'. Disconnecting rolls back what is not
 -- committed.
 connectMSSQL :: MSSQL.ConnectSettings -> IO Connection
-connectMSSQL settings = do
+connectMSSQL = connectMSSQLWith defaultOptions
+
+-- | 'connectMSSQL' with options of the driver.
+--
+-- > conn <- connectMSSQLWith defaultOptions { optLastInsertId = True } settings
+connectMSSQLWith :: Options -> MSSQL.ConnectSettings -> IO Connection
+connectMSSQLWith opts settings = do
   c <- MSSQL.connectWith settings
   flip onException (MSSQL.close c) $ do
     ver <- request c "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128))" []
@@ -61,7 +94,7 @@ connectMSSQL settings = do
               [[rb]] -> fromSql (fromColumnOf ver rb)
               _ -> ""
     runChecked c "SET IMPLICIT_TRANSACTIONS ON"
-    Connection c settings v <$> newMVar Nothing
+    Connection c settings v <$> newMVar Nothing <*> pure opts <*> newIORef Nothing
   where
     fromColumnOf r rb = case respColumns r of
       Just [MetaColumnData _ _ ti _ _] -> fromColumn ti rb
@@ -91,6 +124,20 @@ withConn c act = modifyMVar (connActive c) $ \a -> do
   r <- act
   return (Nothing, r)
 
+-- | The value generated for the @IDENTITY@ column by the last @INSERT@
+-- statement run with 'Database.HDBC.run', 'Database.HDBC.execute' (the last
+-- one of 'Database.HDBC.executeMany') or 'Database.HDBC.executeRaw' of a
+-- statement of this connection, when 'optLastInsertId' is on:
+-- @SCOPE_IDENTITY()@, the last value when the statement inserts several
+-- rows. 'Nothing' when the table has no @IDENTITY@ column, when the
+-- @INSERT@ failed, before the first one, or when the option is off.
+--
+-- The value is known once the response of the statement has been read:
+-- the rows of a result set (of @INSERT ... OUTPUT@) still being fetched are
+-- read into memory first.
+lastInsertId :: Connection -> IO (Maybe Integer)
+lastInsertId c = withConn c (readIORef (connLastId c))
+
 runChecked :: MSSQL.Connection -> String -> IO ()
 runChecked c stmt = request c stmt [] >>= throwErrors
 
@@ -108,7 +155,7 @@ instance IConnection Connection where
     finish st
     return n
   prepare = newStatement
-  clone c = connectMSSQL (connSettings c)
+  clone c = connectMSSQLWith (connOptions c) (connSettings c)
   hdbcDriverName _ = driverName
   hdbcClientVer _ = CURRENT_PACKAGE_VERSION
   proxiedClientName = hdbcDriverName
@@ -193,7 +240,10 @@ newStatement conn stmt = do
           mapM_ activeSuspend a
           modifyMVar_ ref (\(State _ _) -> return (State [] NoRows))
           mask_ $ do
-            r <- start (connRaw conn) s ps
+            r <- if optLastInsertId (connOptions conn) && isInsert s
+              then start (connRaw conn) (s ++ identitySuffix)
+                         (params ps ++ [identityParam]) (Just keepIdentity)
+              else start (connRaw conn) s (params ps) Nothing
             case r of
               NoResultSet n -> return (Nothing, n)
               ResultSet cols str -> do
@@ -255,3 +305,22 @@ newStatement conn stmt = do
   where
     -- the values are converted when the row is fetched
     forceList xs = foldr seq xs xs
+
+    params = zipWith toParam [1 ..]
+
+    keepIdentity out = do
+      r <- try (Q.outputValue out identityName) :: IO (Either SomeException (Maybe T.Text))
+      writeIORef (connLastId conn) (either (const Nothing) (>>= readMaybe . T.unpack) r)
+
+-- | The output parameter of 'optLastInsertId'.
+identityName :: T.Text
+identityName = T.pack "@hdbc_mssql_identity"
+
+-- | On a new line: after a line comment too. NOCOUNT: the assignment is not
+-- counted in the rows affected (the setting ends with @sp_executesql@).
+identitySuffix :: String
+identitySuffix = "\n;SET NOCOUNT ON; SET " ++ T.unpack identityName ++ " = CAST(SCOPE_IDENTITY() AS nvarchar(40))"
+
+-- | A NULL @nvarchar(4000)@.
+identityParam :: Param
+identityParam = Param identityName True (toParamValue' SqlNull)

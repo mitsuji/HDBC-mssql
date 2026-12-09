@@ -22,13 +22,11 @@ import qualified Data.ByteString.Lazy as LB
 import Data.IORef
 import qualified Data.Text as T
 
-import Database.HDBC (SqlValue)
 import qualified Database.MSSQLServer.Connection as MSSQL
 import qualified Database.MSSQLServer.Query as Q
 import Database.Tds.Message (MetaColumnData, RawBytes)
 
 import Database.HDBC.MSSQL.Internal.Response (sqlError, timeoutError)
-import Database.HDBC.MSSQL.Internal.Value (toParam)
 
 
 -- | How a statement started.
@@ -43,7 +41,11 @@ type End = Maybe SomeException
 -- | Send a statement (a SQL batch without parameters, @sp_executesql@
 -- otherwise) and wait for its first result set, or for the end of the
 -- response when there is none.
-start :: MSSQL.Connection -> String -> [SqlValue] -> IO Start
+--
+-- The action, if any, is given the output parameters at the end of the
+-- response (also when there were errors, thrown afterwards): before 'start'
+-- returns when there is no result set, after the last row otherwise.
+start :: MSSQL.Connection -> String -> [Q.Param] -> Maybe (Q.Outputs -> IO ()) -> IO Start
 
 -- | The next row, or the end of the result set (and of the response: the
 -- rest of it is read and discarded).
@@ -83,7 +85,7 @@ instance Exception Aborted
 readAhead :: Int
 readAhead = 1024 * 1024
 
-start raw stmt ps = do
+start raw stmt ps onOutputs = do
   startV <- newEmptyMVar
   q <- newTVarIO []
   bytes <- newTVarIO 0
@@ -93,10 +95,12 @@ start raw stmt ps = do
   tid <- mask_ $ forkIOWithUnmask $ \unmask -> do
     tid <- myThreadId
     let s = Stream tid q bytes stop taken
-    r <- try $ unmask $ Q.queryMultiple raw (T.pack stmt) (zipWith toParam [1 ..] ps) $ \rs -> do
+    r <- try $ unmask $ Q.queryMultiple raw (T.pack stmt) ps $ \rs -> do
       m <- Q.nextResultSet rs
       case m of
-        Nothing -> Just . toInteger <$> Q.rowsAffected rs
+        Nothing -> do
+          outputs rs
+          Just . toInteger <$> Q.rowsAffected rs
         Just cols -> do
           writeIORef started True
           putMVar startV (Right (ResultSet cols s))
@@ -115,6 +119,7 @@ start raw stmt ps = do
                         return True
                     when more loop
           loop
+          outputs rs
           return Nothing
     let end = case r of
           Right _ -> Nothing
@@ -133,6 +138,14 @@ start raw stmt ps = do
   r <- takeMVar startV `onException` throwTo tid Aborted
   either throwIO return r
   where
+    -- the outputs come at the end of the response: read the rest of it
+    -- (the later result sets are discarded anyway)
+    outputs rs = case onOutputs of
+      Nothing -> return ()
+      Just f -> do
+        let skip = Q.nextResultSet rs >>= maybe (return ()) (const skip)
+        skip
+        Q.resultsOutputs rs >>= f
     size row = sum [ 16 + maybe 0 (fromIntegral . LB.length) v | v <- row ]
 
 -- | Take what the thread has read: wait for something.
