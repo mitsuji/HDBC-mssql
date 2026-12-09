@@ -1,5 +1,15 @@
 # Changelog for HDBC-mssql
 
+## 0.1.1.0
+
+- `lastInsertId`: the value generated for the `IDENTITY` column by the last
+  `INSERT` (`SCOPE_IDENTITY()`), e.g. after an `INSERT` made by HRR. On
+  when the connection is made with `connectMSSQLWith defaultOptions
+  { optLastInsertId = True }`: an `INSERT` statement is then sent with
+  `SET @hdbc_mssql_identity = SCOPE_IDENTITY()` after it, read as an output
+  parameter of `sp_executesql`. Off by default.
+- Requires mssql-simple >= 0.7.4 (`resultsOutputs`).
+
 ## 0.1.0.0
 
 First release: a Microsoft SQL Server driver for HDBC, built on
