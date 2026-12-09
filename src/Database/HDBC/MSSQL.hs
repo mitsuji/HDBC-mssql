@@ -59,6 +59,19 @@
 -- > _ <- run conn "INSERT INTO customers (name) VALUES (?)" [toSql "Alice"]
 -- > Just i <- lastInsertId conn
 --
+-- Transactions: as HDBC requires, a transaction starts with the first
+-- statement and lasts until 'Database.HDBC.commit' or
+-- 'Database.HDBC.rollback', also after a @SELECT@ of a table alone: commit it before a
+-- pooled connection is given back. With 'optAutoCommit', each statement is
+-- committed when it ends (as in mssql-simple, ADO.NET, ODBC), and
+-- 'inTransaction' (or 'beginTransaction') runs several in one transaction:
+--
+-- > conn <- connectMSSQLWith defaultOptions { optAutoCommit = True } settings
+-- > rows <- quickQuery' conn "SELECT id FROM customers" []   -- no transaction left open
+-- > inTransaction conn $ \c -> do
+-- >   _ <- run c "UPDATE accounts SET balance = balance - ? WHERE id = ?" [toSql amount, toSql from]
+-- >   run c "UPDATE accounts SET balance = balance + ? WHERE id = ?" [toSql amount, toSql to]
+--
 -- Errors are 'Database.HDBC.SqlError's: 'seNativeError' is the error number
 -- of SQL Server ('seState' is empty: there is no SQLSTATE), -1 for the
 -- errors of the driver, and -2 for the command timeout
@@ -70,9 +83,14 @@ module Database.HDBC.MSSQL
   , connectMSSQL
   , connectMSSQLString
   , connectMSSQLWith
-  , Options (..)
+  , Options
+  , optLastInsertId
+  , optAutoCommit
   , defaultOptions
   , lastInsertId
+    -- * Transactions
+  , beginTransaction
+  , inTransaction
   , parseConnectionString
   , rawConnection
   , withRawConnection

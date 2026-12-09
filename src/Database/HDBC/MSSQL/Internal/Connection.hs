@@ -3,10 +3,14 @@
 module Database.HDBC.MSSQL.Internal.Connection
   ( Connection
   , connectMSSQL
-  , Options (..)
+  , Options
+  , optLastInsertId
+  , optAutoCommit
   , defaultOptions
   , connectMSSQLWith
   , lastInsertId
+  , beginTransaction
+  , inTransaction
   , rawConnection
   , withRawConnection
   , driverName
@@ -19,7 +23,7 @@ import Data.IORef
 import qualified Data.Text as T
 import Text.Read (readMaybe)
 
-import Database.HDBC (IConnection (..), SqlValue (..), fromSql, fetchAllRows')
+import Database.HDBC (IConnection (..), SqlValue (..), fromSql, fetchAllRows', withTransaction)
 import Database.HDBC.ColTypes (SqlColDesc)
 import Database.HDBC.Statement (Statement (..))
 import qualified Database.MSSQLServer.Connection as MSSQL
@@ -46,7 +50,8 @@ data Connection = Connection
     -- ^ the identity value of the last @INSERT@ ('optLastInsertId')
   }
 
--- | Options of the driver.
+-- | Options of the driver: 'defaultOptions' with fields set, e.g.
+-- @defaultOptions { optAutoCommit = True }@.
 data Options = Options
   { optLastInsertId :: !Bool
     -- ^ Keep the value generated for the @IDENTITY@ column by each @INSERT@
@@ -55,11 +60,18 @@ data Options = Options
     -- whose first word is @INSERT@ is sent with
     -- @SET \@hdbc_mssql_identity = SCOPE_IDENTITY()@ after it (with
     -- @SET NOCOUNT ON@, which ends with @sp_executesql@).
+  , optAutoCommit :: !Bool
+    -- ^ Autocommit mode, as SQL Server is by default (and mssql-simple):
+    -- each statement is committed when it ends, and a transaction lasts
+    -- from 'beginTransaction' (or 'inTransaction') to 'commit' or
+    -- 'rollback'. Otherwise (as HDBC requires) a transaction starts with
+    -- the first statement (@SET IMPLICIT_TRANSACTIONS ON@), also of a
+    -- @SELECT@, and lasts until 'commit' or 'rollback'.
   } deriving (Show, Eq)
 
--- | The default options: 'optLastInsertId' is off.
+-- | The default options: 'optLastInsertId' and 'optAutoCommit' are off.
 defaultOptions :: Options
-defaultOptions = Options { optLastInsertId = False }
+defaultOptions = Options { optLastInsertId = False, optAutoCommit = False }
 
 -- | A statement whose result set is being streamed: the response must be
 -- read (or cancelled) before the next request.
@@ -76,14 +88,14 @@ driverName = "mssql"
 --
 -- As HDBC requires, the connection is not in autocommit mode: a transaction
 -- starts with the first statement (@SET IMPLICIT_TRANSACTIONS ON@) and
--- lasts until 'commit' or 'rollback'. Disconnecting rolls back what is not
--- committed.
+-- lasts until 'commit' or 'rollback' ('optAutoCommit' changes this).
+-- Disconnecting rolls back what is not committed.
 connectMSSQL :: MSSQL.ConnectSettings -> IO Connection
 connectMSSQL = connectMSSQLWith defaultOptions
 
 -- | 'connectMSSQL' with options of the driver.
 --
--- > conn <- connectMSSQLWith defaultOptions { optLastInsertId = True } settings
+-- > conn <- connectMSSQLWith defaultOptions { optAutoCommit = True, optLastInsertId = True } settings
 connectMSSQLWith :: Options -> MSSQL.ConnectSettings -> IO Connection
 connectMSSQLWith opts settings = do
   c <- MSSQL.connectWith settings
@@ -93,7 +105,7 @@ connectMSSQLWith opts settings = do
     let v = case respRows ver of
               [[rb]] -> fromSql (fromColumnOf ver rb)
               _ -> ""
-    runChecked c "SET IMPLICIT_TRANSACTIONS ON"
+    unless (optAutoCommit opts) $ runChecked c "SET IMPLICIT_TRANSACTIONS ON"
     Connection c settings v <$> newMVar Nothing <*> pure opts <*> newIORef Nothing
   where
     fromColumnOf r rb = case respColumns r of
@@ -137,6 +149,22 @@ withConn c act = modifyMVar (connActive c) $ \a -> do
 -- read into memory first.
 lastInsertId :: Connection -> IO (Maybe Integer)
 lastInsertId c = withConn c (readIORef (connLastId c))
+
+-- | With 'optAutoCommit', start a transaction (unless one is open), to run
+-- several statements until 'commit' or 'rollback'. Without it, nothing:
+-- a transaction starts anyway with the next statement (that reads or
+-- writes a table; @BEGIN TRANSACTION@ would open a second one).
+beginTransaction :: Connection -> IO ()
+beginTransaction c
+  | optAutoCommit (connOptions c) =
+      withConn c $ runChecked (connRaw c) "IF @@TRANCOUNT = 0 BEGIN TRANSACTION"
+  | otherwise = return ()
+
+-- | Run the action in a transaction: 'beginTransaction', then
+-- 'Database.HDBC.withTransaction' (committed when the action returns,
+-- rolled back when it throws).
+inTransaction :: Connection -> (Connection -> IO a) -> IO a
+inTransaction c act = beginTransaction c >> withTransaction c act
 
 runChecked :: MSSQL.Connection -> String -> IO ()
 runChecked c stmt = request c stmt [] >>= throwErrors

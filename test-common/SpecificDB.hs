@@ -7,7 +7,9 @@ import Database.HDBC.MSSQL
 import System.Environment (lookupEnv)
 
 -- | MSSQL_HOST, MSSQL_PORT, MSSQL_USER, MSSQL_PASSWORD, MSSQL_DATABASE,
--- MSSQL_CA_FILE as in the integration tests.
+-- MSSQL_CA_FILE as in the integration tests; in autocommit mode
+-- ('optAutoCommit') when MSSQL_AUTOCOMMIT is set (runtests runs the tests
+-- in both modes).
 connectDB :: IO Connection
 connectDB = handleSqlError $ do
   host <- fromMaybe "localhost" <$> lookupEnv "MSSQL_HOST"
@@ -16,7 +18,8 @@ connectDB = handleSqlError $ do
   pass <- fromMaybe "" <$> lookupEnv "MSSQL_PASSWORD"
   db   <- fromMaybe "master" <$> lookupEnv "MSSQL_DATABASE"
   caFile <- lookupEnv "MSSQL_CA_FILE"
-  connectMSSQL defaultConnectSettings
+  auto <- maybe False (not . null) <$> lookupEnv "MSSQL_AUTOCOMMIT"
+  connectMSSQLWith defaultOptions { optAutoCommit = auto } defaultConnectSettings
     { csHost = host
     , csPort = port
     , csDatabase = db
