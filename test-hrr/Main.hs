@@ -5,7 +5,7 @@
 -- the integration tests (skipped when MSSQL_HOST is not set).
 module Main (main) where
 
-import Control.Exception (bracket)
+import Control.Exception (bracket, try, ErrorCall(..), throwIO)
 import Data.Int (Int32)
 import qualified Data.Maybe as M
 import Language.Haskell.TH (runQ)
@@ -13,7 +13,7 @@ import System.Environment (lookupEnv)
 import System.Exit (exitSuccess)
 import Test.Hspec
 
-import Database.HDBC (commit, disconnect, runRaw)
+import Database.HDBC (commit, disconnect, runRaw, quickQuery', SqlValue(..))
 import Database.HDBC.MSSQL
 import Database.HDBC.Record (runInsert, runQuery', runKeyUpdate)
 import Database.HDBC.Schema.Driver (getFieldsWithMap, getPrimaryKey, emptyLogChan)
@@ -54,7 +54,10 @@ withTable settings act = bracket (connectMSSQL settings) disconnect $ \c -> do
   return r
 
 withIdentityTable :: ConnectSettings -> (Connection -> IO a) -> IO a
-withIdentityTable settings act = bracket (connectMSSQLWith defaultOptions { optLastInsertId = True } settings) disconnect $ \c -> do
+withIdentityTable = withIdentityTableWith defaultOptions { optLastInsertId = True }
+
+withIdentityTableWith :: Options -> ConnectSettings -> (Connection -> IO a) -> IO a
+withIdentityTableWith opts settings act = bracket (connectMSSQLWith opts settings) disconnect $ \c -> do
   runRaw c "IF OBJECT_ID('dbo.hrr_u') IS NOT NULL DROP TABLE dbo.hrr_u"
   runRaw c "CREATE TABLE dbo.hrr_u (id int IDENTITY(1,1) PRIMARY KEY, name nvarchar(50) NOT NULL)"
   commit c
@@ -118,3 +121,23 @@ spec settings = do
       commit c
       (n1, i1, n2, i2) `shouldBe` (1, Just 1, 1, Just 2)
       runQuery' c (relationalQuery U.hrrU) () >>= (`shouldBe` [U.HrrU 1 "a", U.HrrU 2 "b"])
+
+  describe "optAutoCommit" $ do
+    let opts = defaultOptions { optAutoCommit = True, optLastInsertId = True }
+    it "commits each INSERT of HRR, seen by another connection" $ withIdentityTableWith opts settings $ \c -> do
+      n <- runInsert c (derivedInsert U.name') "a"
+      i <- lastInsertId c
+      (n, i) `shouldBe` (1, Just 1)
+      quickQuery' c "SELECT @@TRANCOUNT" [] >>= (`shouldBe` [[SqlInt32 0]])
+      bracket (connectMSSQL settings) disconnect $ \c' -> do
+        rs <- runQuery' c' (relationalQuery U.hrrU) ()
+        commit c'
+        rs `shouldBe` [U.HrrU 1 "a"]
+    it "runs queries of HRR in inTransaction, rolled back when it throws" $ withIdentityTableWith opts settings $ \c -> do
+      _ <- inTransaction c $ \c' -> runInsert c' (derivedInsert U.name') "a"
+      r <- try $ inTransaction c $ \c' -> do
+        _ <- runInsert c' (derivedInsert U.name') "b"
+        runQuery' c' (relationalQuery U.hrrU) () >>= (`shouldBe` [U.HrrU 1 "a", U.HrrU 2 "b"])
+        throwIO (ErrorCall "abort")
+      either (\(ErrorCall m) -> m) (const "") r `shouldBe` "abort"
+      runQuery' c (relationalQuery U.hrrU) () >>= (`shouldBe` [U.HrrU 1 "a"])

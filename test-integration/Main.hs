@@ -768,6 +768,57 @@ spec settings = do
         lastInsertId c `shouldReturn` Just 1
         tranCount c `shouldReturn` [[SqlInt32 0]]
         disconnect c
+    it "reads a streaming result across beginTransaction and inTransaction" $ withAuto $ \c -> do
+      let numbers n = "SELECT TOP (" ++ show (n :: Int) ++ ") CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS int) AS n FROM sys.all_columns a CROSS JOIN sys.all_columns b"
+      runRaw c "CREATE TABLE #t (id int)"
+      st <- prepare c (numbers 5000)
+      _ <- execute st []
+      Just r1 <- fetchRow st
+      beginTransaction c
+      _ <- run c "INSERT INTO #t VALUES (1)" []
+      rollback c
+      st' <- prepare c (numbers 5000)
+      _ <- execute st' []
+      Just r1' <- fetchRow st'
+      _ <- inTransaction c $ \c' -> run c' "INSERT INTO #t VALUES (2)" []
+      rows <- fetchAllRows' st
+      rows' <- fetchAllRows' st'
+      map (map (map (fromSql :: SqlValue -> Int))) [r1 : rows, r1' : rows'] `shouldBe` replicate 2 (map pure [1 .. 5000 :: Int])
+      quickQuery' c "SELECT id FROM #t" [] `shouldReturn` [[SqlInt32 2]]
+      tranCount c `shouldReturn` [[SqlInt32 0]]
+    it "keeps a transaction open after a statement fails in it" $ withAuto $ \c -> do
+      runRaw c "CREATE TABLE #t (id int PRIMARY KEY)"
+      beginTransaction c
+      _ <- run c "INSERT INTO #t VALUES (1)" []
+      run c "INSERT INTO #t VALUES (1)" [] `shouldThrow` (\e -> seNativeError e == 2627)
+      tranCount c `shouldReturn` [[SqlInt32 1]]
+      rollback c
+      quickQuery' c "SELECT COUNT(*) FROM #t" [] `shouldReturn` [[SqlInt32 0]]
+      -- inTransaction rolls it back
+      r <- try $ inTransaction c $ \c' -> run c' "INSERT INTO #t VALUES (2), (2)" []
+      either seNativeError (const 0) r `shouldBe` 2627
+      tranCount c `shouldReturn` [[SqlInt32 0]]
+      -- without a transaction, a failed statement leaves none
+      run c "INSERT INTO #t VALUES (3), (3)" [] `shouldThrow` (\e -> seNativeError e == 2627)
+      tranCount c `shouldReturn` [[SqlInt32 0]]
+      quickQuery' c "SELECT COUNT(*) FROM #t" [] `shouldReturn` [[SqlInt32 0]]
+    it "rolls back a transaction left open by disconnect" $ withDboTable settings "hdbc_mssql_auto" "id int" $ \c0 -> do
+      c <- auto
+      beginTransaction c
+      _ <- run c "INSERT INTO dbo.hdbc_mssql_auto VALUES (1)" []
+      disconnect c
+      c' <- connectMSSQL settings
+      _ <- run c' "INSERT INTO dbo.hdbc_mssql_auto VALUES (2)" []
+      disconnect c'
+      quickQuery' c0 "SELECT COUNT(*) FROM dbo.hdbc_mssql_auto" [] `shouldReturn` [[SqlInt32 0]]
+    it "commits and rolls back without a transaction" $ withAuto $ \c -> do
+      commit c
+      rollback c
+      runRaw c "CREATE TABLE #t (id int)"
+      commit c
+      rollback c
+      quickQuery' c "SELECT COUNT(*) FROM #t" [] `shouldReturn` [[SqlInt32 0]]
+      tranCount c `shouldReturn` [[SqlInt32 0]]
 
   describe "errors" $ do
     it "throws SqlError with the error number" $ withConn settings $ \c -> do
