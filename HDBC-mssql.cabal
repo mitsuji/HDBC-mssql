@@ -1,6 +1,6 @@
 cabal-version:       2.4
 name:                HDBC-mssql
-version:             0.1.1.0
+version:             0.2.0.0
 synopsis:            Microsoft SQL Server driver for HDBC (pure Haskell, no ODBC)
 description:
   An HDBC driver for Microsoft SQL Server and Azure SQL Database, built on

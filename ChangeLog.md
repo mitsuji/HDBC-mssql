@@ -1,5 +1,18 @@
 # Changelog for HDBC-mssql
 
+## 0.2.0.0
+
+- `optAutoCommit`: autocommit mode, as SQL Server is by default (and
+  mssql-simple): no `SET IMPLICIT_TRANSACTIONS ON`, so a `SELECT` alone
+  leaves no transaction open (e.g. on a pooled connection). Off by default.
+- `beginTransaction` (with `optAutoCommit`, start a transaction unless one
+  is open; nothing otherwise) and `inTransaction` (`beginTransaction`, then
+  `withTransaction`): several statements in one transaction with
+  `optAutoCommit`.
+- Breaking: the constructor of `Options` is no longer exported (so that
+  options can be added without a major version): set the fields of
+  `defaultOptions`, e.g. `defaultOptions { optLastInsertId = True }`.
+
 ## 0.1.1.0
 
 - `lastInsertId`: the value generated for the `IDENTITY` column by the last
