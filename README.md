@@ -8,6 +8,12 @@ It is built on [mssql-simple](https://github.com/mitsuji/mssql-simple) and
 SQL Server 2008 - 2022 and Azure SQL Database (TDS 7.4), TLS with certificate
 validation, TDS 8.0 strict encryption and Microsoft Entra ID tokens.
 
+**Documentation:** <https://mitsuji.github.io/mssql-simple/hdbc-mssql.html>
+([日本語](https://mitsuji.github.io/mssql-simple/ja/hdbc-mssql.html)):
+connecting, queries, insert / update / delete, transactions, errors and
+using it from HRR (relational-record),
+with examples that are built and run in CI.
+
 ```haskell
 import Database.HDBC
 import Database.HDBC.MSSQL
